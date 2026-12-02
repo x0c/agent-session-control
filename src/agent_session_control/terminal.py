@@ -30,6 +30,8 @@ import subprocess
 import threading
 import time
 import uuid
+import weakref
+from collections.abc import Callable
 from dataclasses import dataclass
 
 _CALL_TIMEOUT = 10.0
@@ -465,6 +467,7 @@ class PaneInputLock:
 
     def __init__(self, path: str):
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.path = path
         self._path = path
         import fcntl
 
@@ -506,6 +509,36 @@ def input_transaction(backend: TmuxBackend, pane: str):
         yield
 
 
+@dataclass(frozen=True)
+class ServerBinding:
+    """Host-supplied client binding to an already existing tmux server.
+
+    A host that owns its own long-lived server (its own socket name, created
+    before this library existed) can keep using the shared verified input and
+    liveness implementation instead of writing a second one:
+
+    - ``socket`` addresses that existing server instead of the derived
+      ``asc-*`` socket. It is also the stable cross-process identity used for
+      pane lock files, so every process of the host must pass the same name.
+    - ``call_timeout`` is the client-call budget. Interactive hosts keep their
+      own latency budget here; the library default (10 s) suits supervised
+      runs, not a keystroke path.
+    - ``lock_path`` supplies the host's existing per-pane lock file name. A
+      host that upgrades in place keeps one lock namespace across old and new
+      processes; without it the pane locks move to a new file name and two
+      builds running at once would no longer exclude each other.
+
+    Ownership records are not used for a bound host server: this backend is
+    then a client for input/liveness only, never an adopter or killer of the
+    host's panes unless the host explicitly uses :meth:`TmuxBackend.close`
+    with its own record in place.
+    """
+
+    socket: str
+    call_timeout: float = _CALL_TIMEOUT
+    lock_path: Callable[[str], str] | None = None
+
+
 class TmuxBackend:
     """Headless tmux hosting bound to one root/namespace socket.
 
@@ -522,10 +555,13 @@ class TmuxBackend:
         state_dir: str | None = None,
         width: int = _DEFAULT_WIDTH,
         height: int = _DEFAULT_HEIGHT,
+        binding: ServerBinding | None = None,
     ):
         self.namespace = namespace or "default"
         self.root = os.path.abspath(root) if root else None
-        self.socket = socket_name_for(self.root, self.namespace)
+        self.binding = binding
+        self.socket = binding.socket if binding is not None else socket_name_for(self.root, self.namespace)
+        self._call_timeout = binding.call_timeout if binding is not None else _CALL_TIMEOUT
         if lock_dir is not None:
             self.lock_dir = lock_dir
         elif self.root is not None:
@@ -541,7 +577,10 @@ class TmuxBackend:
         self.registry = PaneRegistry(self.state_dir, self.socket)
         self.width = max(40, width)
         self.height = max(10, height)
-        self._locks: dict[str, PaneInputLock] = {}
+        # Weak: a long-lived host must not keep one descriptor per pane it has
+        # ever typed into. Exclusion still holds if an entry is collected —
+        # the advisory lock is the file, not the object.
+        self._locks: weakref.WeakValueDictionary[str, PaneInputLock] = weakref.WeakValueDictionary()
         self._locks_guard = threading.Lock()
 
     # -- argv ------------------------------------------------------------
@@ -550,14 +589,14 @@ class TmuxBackend:
         return ["tmux", "-L", self.socket, "-f", "/dev/null", *args]
 
     def _run(
-        self, *args: str, input_bytes: bytes | None = None, timeout: float = _CALL_TIMEOUT
+        self, *args: str, input_bytes: bytes | None = None, timeout: float | None = None
     ) -> subprocess.CompletedProcess:
         return subprocess.run(
             self._argv(*args),
             input=input_bytes,
             stdout=subprocess.PIPE if input_bytes is None else subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            timeout=timeout,
+            timeout=self._call_timeout if timeout is None else timeout,
             check=False,
             env=tmux_child_env(),
         )
@@ -587,12 +626,24 @@ class TmuxBackend:
     def new_ident(self) -> str:
         return uuid.uuid4().hex[:8]
 
+    def lock_path(self, pane: str) -> str:
+        """Path of the advisory lock file serializing writers to ``pane``.
+
+        A host binding may supply its own path so a live installation keeps
+        exactly one lock namespace across an upgrade (see
+        :class:`ServerBinding`). Everything else derives it from the server
+        socket and the exact pane name.
+        """
+        if self.binding is not None and self.binding.lock_path is not None:
+            return self.binding.lock_path(pane)
+        fingerprint = hashlib.sha256(f"{self.socket}\0{pane}".encode()).hexdigest()[:32]
+        return os.path.join(self.lock_dir, f"{fingerprint}.lock")
+
     def pane_lock(self, pane: str) -> PaneInputLock:
         with self._locks_guard:
             lock = self._locks.get(pane)
             if lock is None:
-                fingerprint = hashlib.sha256(f"{self.socket}\0{pane}".encode()).hexdigest()[:32]
-                lock = PaneInputLock(os.path.join(self.lock_dir, f"{fingerprint}.lock"))
+                lock = PaneInputLock(self.lock_path(pane))
                 self._locks[pane] = lock
             return lock
 
@@ -1055,7 +1106,7 @@ class TmuxBackend:
                 self._argv(*args),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                timeout=_CALL_TIMEOUT,
+                timeout=self._call_timeout,
                 check=False,
                 env=tmux_child_env(),
             )
@@ -1100,7 +1151,7 @@ class TmuxBackend:
                 input=text.encode("utf-8", "replace"),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                timeout=_CALL_TIMEOUT,
+                timeout=self._call_timeout,
                 check=False,
                 env=tmux_child_env(),
             )
@@ -1122,7 +1173,7 @@ class TmuxBackend:
                 self._argv("delete-buffer", "-b", buffer_name),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=_CALL_TIMEOUT,
+                timeout=self._call_timeout,
                 check=False,
                 env=tmux_child_env(),
             )
@@ -1278,4 +1329,18 @@ class TmuxBackend:
         names = (proc.stdout or b"").decode("utf-8", "replace").split()
         return self.registry.owned_on_socket(self.socket, names)
 
-    __all__ = ["TmuxBackend"]
+
+__all__ = [
+    "InjectionResult",
+    "PaneInputLock",
+    "ServerBinding",
+    "TmuxBackend",
+    "TmuxError",
+    "UncertainInjection",
+    "blocked_input_cause",
+    "input_transaction",
+    "pane_name_for",
+    "plain_text",
+    "socket_name_for",
+    "tmux_child_env",
+]

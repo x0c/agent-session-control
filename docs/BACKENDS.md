@@ -104,6 +104,30 @@ footer reads `↑/↓ Navigate · enter Confirm`, caught by `blocked_input_cause
 requires per-session stdio MCP injection and refuses `antigravity` before
 serving.
 
+## Host-supplied server binding (`terminal.ServerBinding`)
+
+A host that already owns a long-lived tmux server (its own socket name, its
+own panes and viewers) reuses this module's verified input and liveness
+instead of keeping a second implementation, without this library taking
+ownership of that server:
+
+- `socket` addresses the host's existing server rather than the derived
+  `asc-*` one, and is the stable identity hashed into pane lock files, so
+  every host process passes the same name;
+- `call_timeout` lets an interactive host keep its own latency budget (a
+  keystroke path cannot wait the 10 s supervised-run default);
+- `lock_path(pane)` supplies the host's existing per-pane lock file, so an
+  in-place upgrade keeps exactly one cross-process lock namespace while an
+  older build is still running. Without it, locks move to a derived file and
+  two builds running at once would no longer exclude each other.
+
+A bound backend fabricates no ownership record: `owned_panes()` stays empty,
+`host()` still refuses to adopt live panes, and `close()` refuses without a
+record. The binding is a client attachment for verified input, liveness and
+submission; pane lifecycle remains with the host. Pane locks are cached
+weakly so a long-lived host does not accumulate one descriptor per pane it
+has ever typed into; exclusion is the advisory file, not the object.
+
 ## Host injection hooks
 
 `SupervisorHooks` (`supervisor.py`) is the full interface. Every side
@@ -298,6 +322,13 @@ applies the bound). No second projection algorithm lives in the engine.
   file/stdin reads are bounded, oversized/invalid-UTF-8/missing inputs refuse
   as `usage_error` without echo or traceback; dry-run emits only redacted
   projections and creates no state.
+  `terminal.ServerBinding` re-verification (2026-12-02): a tmux server
+  created outside the library on a host-chosen socket is driven through the
+  bound backend — `liveness` alive, readiness marker, paste plus Enter
+  echoing the exact line, `owned_panes()` empty (no adoption), and
+  authoritative `dead` after the server is killed; the binding also carries
+  the host socket name, its 1.5 s call budget and its lock path
+  (`tests/test_engine_terminal.py`, 31 tests).
 - Supervisor semantics over fake observer/backend: native settle, certain
   vs uncertain dispatch, no-replay recovery, binding retries and bounded
   give-up, missing-history bound, generation reset, mixed attribution,

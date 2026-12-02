@@ -5,19 +5,24 @@ a per-test tmux socket. They never enumerate or touch user sessions: every
 pane is created by the backend under test and killed in teardown.
 """
 
+import gc
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
+import uuid
 
 import pytest
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 
+from agent_session_control import terminal as terminal_module  # noqa: E402
 from agent_session_control.terminal import (  # noqa: E402
+    ServerBinding,
     TmuxBackend,
     TmuxError,
     blocked_input_cause,
@@ -57,6 +62,57 @@ def test_socket_identity_covers_root_and_namespace():
     pane = pane_name_for("My NS", "Claude", "abcdef123456")
     assert pane.startswith("asc-")
     assert " " not in pane and "/" not in pane
+
+
+def test_server_binding_targets_the_host_socket_and_latency_budget(monkeypatch):
+    """A host that owns its server keeps its socket name and call budget."""
+    seen: dict = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["timeout"] = kwargs.get("timeout")
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout=b"", stderr=b"")
+
+    backend = TmuxBackend("host", binding=ServerBinding(socket="host-server", call_timeout=1.5))
+    monkeypatch.setattr(terminal_module.subprocess, "run", fake_run)
+    assert backend.liveness("host-pane") == "alive"
+    assert seen["argv"][:3] == ["tmux", "-L", "host-server"], "the derived asc-* socket must be overridden"
+    assert seen["timeout"] == 1.5
+    assert backend.socket == "host-server"
+
+
+def test_server_binding_lock_path_preserves_the_host_lock_namespace(tmp_path):
+    """An upgrade in place keeps one advisory lock file per pane."""
+
+    def host_lock(pane: str) -> str:
+        return str(tmp_path / "host-locks" / f"{pane}.lock")
+
+    binding = ServerBinding(socket="host-server", lock_path=host_lock)
+    first = TmuxBackend("host", binding=binding)
+    second = TmuxBackend("host", binding=binding)
+    assert first.lock_path("pane-a") == second.lock_path("pane-a") == host_lock("pane-a")
+    assert first.pane_lock("pane-a").path == host_lock("pane-a")
+    assert os.path.exists(host_lock("pane-a"))
+    with first.pane_lock("pane-a"):
+        with first.pane_lock("pane-a"):
+            pass  # reentrant within one backend and thread
+    assert first.lock_path("pane-b") != first.lock_path("pane-a")
+    # Without a host binding the path stays derived from socket plus pane.
+    derived = TmuxBackend("host", root=str(tmp_path / "derived"), binding=ServerBinding(socket="host-server"))
+    assert derived.lock_path("pane-a") != host_lock("pane-a")
+    assert derived.lock_path("pane-a").startswith(str(tmp_path / "derived" / "locks" / "panes"))
+
+
+def test_pane_lock_cache_does_not_retain_every_pane_forever(tmp_path):
+    """A long-lived host must not accumulate one descriptor per pane it typed into."""
+    backend = make_backend(tmp_path)
+    held = backend.pane_lock("pane-a")
+    assert "pane-a" in backend._locks
+    del held
+    gc.collect()
+    assert "pane-a" not in backend._locks
+    with backend.pane_lock("pane-a") as again:
+        assert again.path == backend.lock_path("pane-a")
 
 
 def test_blocked_dialog_guard_refuses_keyboard_owned_panes():
@@ -577,6 +633,59 @@ def test_pane_input_lock_serializes_threads(tmp_path):
         assert order in (["a-in", "a-out", "b-in", "b-out"], ["b-in", "b-out", "a-in", "a-out"])
     finally:
         backend.close(pane)
+
+
+@needs_tmux
+def test_server_binding_drives_an_existing_host_server(tmp_path):
+    """Bind to a host-owned server: drive input/liveness, never adopt or kill panes."""
+    socket = f"asc-bind-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    env = {**os.environ, "TMUX_TMPDIR": "/tmp"}
+
+    def tmux(*args):
+        return subprocess.run(
+            ["tmux", "-L", socket, *args], capture_output=True, text=True, env=env, timeout=30, check=False
+        )
+
+    tmux(
+        "-f",
+        "/dev/null",
+        "new-session",
+        "-d",
+        "-s",
+        "host-pane",
+        "-x",
+        "100",
+        "-y",
+        "30",
+        "--",
+        sys.executable,
+        ECHO_AGENT,
+    )
+    backend = TmuxBackend(
+        "host",
+        binding=ServerBinding(
+            socket=socket,
+            call_timeout=3.0,
+            lock_path=lambda pane: str(tmp_path / "host-locks" / f"{pane}.lock"),
+        ),
+    )
+    try:
+        assert backend.liveness("host-pane") == "alive"
+        assert backend.wait_ready("host-pane", ("ECHO-READY",), timeout=20.0)
+        assert backend.paste_detailed("host-pane", "host-bound line").ok
+        assert backend.send_key_detailed("host-pane", "Enter").ok
+        deadline = time.monotonic() + 10.0
+        seen = ""
+        while time.monotonic() < deadline:
+            seen = (backend.capture("host-pane") or "").replace("\x1b", "")
+            if "ECHO:host-bound line" in seen:
+                break
+            time.sleep(0.2)
+        assert "ECHO:host-bound line" in seen
+        assert backend.owned_panes() == [], "a bound host server is never claimed as owned"
+    finally:
+        tmux("kill-server")
+    assert backend.liveness("host-pane") == "dead", "a gone server is authoritative target loss"
 
 
 def test_socket_names_distinguish_case(tmp_path):

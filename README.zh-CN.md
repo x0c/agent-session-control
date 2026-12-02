@@ -2,14 +2,14 @@
 
 **语言：** [English](README.md) | 简体中文
 
-从 Python 启动并跟踪本机 **Claude Code**、**Codex CLI**、**OpenCode**、**Cursor**、**Pi** 与 **Antigravity** 编码助手会话：纯启动计划、带 runtime 兑底的最简会话开启、可审计运行、按会话 stdio MCP 接线，并自带 [agent-client-protocol](https://github.com/agentclientprotocol/agent-client-protocol)（ACP）适配器。
+从 Python 启动并跟踪本机 **Claude Code**、**Codex CLI**、**OpenCode**、**Cursor**、**Pi** 与 **Antigravity** 编码助手会话：纯启动计划、带 runtime 兜底的最简会话开启、可审计运行、按会话 stdio MCP 接线，并自带 [agent-client-protocol](https://github.com/agentclientprotocol/agent-client-protocol)（ACP）适配器。
 
 这是 **Python 库 + JSON 命令行 + ACP 适配器**，不是终端界面、不是会话管理器、也不是历史解析器（历史观测委托给 [SessKit](https://github.com/x0c/sesskit)）。
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/x0c/agent-session-control/actions/workflows/ci.yml/badge.svg)](https://github.com/x0c/agent-session-control/actions/workflows/ci.yml)
 
-状态：0.1.4（见 [docs/INTEGRATION.md](docs/INTEGRATION.md) 与 [docs/CONTRACT.md](docs/CONTRACT.md)）。各运行时限制见下文。
+状态：0.1.5（见 [docs/INTEGRATION.md](docs/INTEGRATION.md) 与 [docs/CONTRACT.md](docs/CONTRACT.md)）。各运行时限制见下文。
 
 支持的 CLI 版本（2026-11-13 验证）：Claude Code 2.1.303、Codex CLI 0.137.0、
 OpenCode 1.19.5、Cursor agent 2026.09.23-86fc751、Pi 1.5.2。仅支持各运行时的
@@ -17,59 +17,61 @@ OpenCode 1.19.5、Cursor agent 2026.09.23-86fc751、Pi 1.5.2。仅支持各运�
 
 ## 安装
 
-请在项目的虚拟环境中，从 [PyPI](https://pypi.org/project/agent-session-control/0.1.4/) 安装固定版本。
+请在项目的虚拟环境中，从 [GitHub 发布页](https://github.com/x0c/agent-session-control/releases/tag/v0.1.5) 安装固定 wheel；PyPI 仅有历史版本 0.1.1/0.1.2。
 
 需要 **Python 3.10–3.14（推荐 3.12）**。默认 tmux 后端运行于 **macOS 与 Linux**；Windows/WSL 不受支持。Homebrew 的 `python3` 可能是官方 `agent-client-protocol` SDK 不支持的 3.15——安装 `acp` extra 时请使用 3.10–3.14 解释器。
 
 ```bash
-VERSION=0.1.4
+VERSION=0.1.5
+BASE=https://github.com/x0c/agent-session-control/releases/download/v${VERSION}
 SESSKIT=https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl
+WHEEL="agent-session-control @ ${BASE}/agent_session_control-${VERSION}-py3-none-any.whl"
 
 # 仅核心：启动计划、存储、证据关联、JSON 命令行（仅标准库）。
-python -m pip install "agent-session-control==${VERSION}"
+python -m pip install "${WHEEL}"
 
 # 可观测控制器（+ SessKit 原生历史观测）。
 # SessKit 尚未上架 PyPI：请把其固定 wheel 与 extra 写在同一条安装命令里。
 #（tool.uv.sources 只是 uv 设置，不是 wheel 元数据，pip 需要命令行上的 URL。）
-python -m pip install "sesskit @ ${SESSKIT}" "agent-session-control[history]==${VERSION}"
+python -m pip install "sesskit @ ${SESSKIT}" "${WHEEL}[history]"
 
 # ACP 适配器（基于可观测控制器，默认完整安装）。
-python -m pip install "sesskit @ ${SESSKIT}" "agent-session-control[history,acp]==${VERSION}"
+python -m pip install "sesskit @ ${SESSKIT}" "${WHEEL}[history,acp]"
 
 python -c "import agent_session_control; print(agent_session_control.__version__)"
 ```
 
 尚无虚拟环境时，先运行 `python3 -m venv .venv && . .venv/bin/activate`。
 
-GitHub 也提供相同的 [wheel 与源码归档](https://github.com/x0c/agent-session-control/releases/tag/v0.1.4)，并附有 SHA256 校验文件。
+GitHub 也提供相同的 [wheel 与源码归档](https://github.com/x0c/agent-session-control/releases/tag/v0.1.5)，并附有 SHA256 校验文件。
 
-## 今日可用（已测试）
+## 已支持功能（已测试）
 
 - **纯启动计划**（`agent_session_control.runtime`）：六个内置运行时
   （`claude`、`codex`、`opencode`、`cursor`、`pi`、`antigravity`）的
   `build_create_plan` / `build_resume_plan`，以及第三方 `RuntimeProfile`
-  显式注册。计划是不可变 argv 数组——构造计划永不启动进程、修改存储、
-  改全局配置或发起模型请求。调用方默认值被保留（不传 model 就没有
+  显式注册。计划是不可变的 argv 数组——构造计划不会启动进程、修改存储、
+  改全局配置或发起模型请求。调用方默认值会被保留（不传 model 就没有
   `--model`，不传 `auto_approve` 就不放行审批）。不支持的选项在启动前
-  直接失败，永不静默降级。
+  直接失败，不会静默降级。
 - **最简开启（尽力完成）**（`agent_session_control.besteffort`）：`session create`
   省略 `--runtime` 时按注册表顺序尝试候选——可用性门控、同一 runtime
-  退避重试、跨 runtime 兑底；可选 `--prompt` 走持久化路径提交首轮，并在
-  有界确认窗口内观察（登录/配额类快速失败会关闭会话并兑底下一个）。
+  退避重试、跨 runtime 兜底；可选 `--prompt` 走持久化路径提交首轮，并在
+  有界确认窗口内观察（登录/配额类快速失败会关闭会话并兜底下一个）。
   每一步都进入输出的 attempt 日志；全部失败报稳定错误 `create_exhausted`。
-  不确定的结果只如实上报，绝不自动重试。显式传 `--runtime` 保持原有单次语义不变。
+  不确定的结果只如实上报，不会自动重试。显式传 `--runtime` 保持原有单次语义不变。
 - **按会话 stdio MCP**（`mcp_servers=`）：`claude` / `codex` / `opencode`
   的已验证仅启动期通道，每条都用一次性 stdio fixture 对真实已安装 CLI
-  做过端到端证明（未改全局配置）。密钥永不上 argv；真实值只走
+  做过端到端证明（未改全局配置）。密钥不会进入 argv；真实值只走
   `plan.env`，且不在任何展示投影中出现。`cursor`、`pi` 与
-  `antigravity` 只从持久配置文件读 MCP 服务，因此按启动配置会被诚实拒绝（`unsupported`）。
+  `antigravity` 只从持久配置文件读 MCP 服务，因此按启动配置会被明确拒绝（`unsupported`）。
 - **持久化审计运行**（`agent_session_control.store`）：`RunStore`，同一事务
   actor 审计、不可变幂等键、跨进程 `UNIQUE` 准入、按命名空间分库、
-  可配置 root 与 supervisor 身份。只读访问永不创建存储。
+  可配置 root 与 supervisor 身份。只读访问不会创建存储。
 - **证据关联**（`agent_session_control.correlation`）：`marker` /
   `wire_prompt` / `own_message` / `correlate` / `build_result`。只有原生
   用户消息证据能证明输入已记录。缺失用量保持 `null`；重复的用量观测去重，
-  永不加总成虚假账单。`completed` 只表示关联回合结束，不表示任务通过验收。
+  不会加总成虚假账单。`completed` 只表示关联回合结束，不表示任务通过验收。
 - **共享模型与端口**（`agent_session_control.models`）：`SessionHandle` /
   `ControlEvent` / `RunResult`、提示块辅助函数（标准 `text` +
   `resource_link`）与引擎 `LocalController`、JSON CLI、ACP 适配器共用的异步
@@ -84,7 +86,7 @@ GitHub 也提供相同的 [wheel 与源码归档](https://github.com/x0c/agent-s
 
 ## 快速使用
 
-一条命令、不选 runtime——带退避重试与跨 runtime 兑底的最简开启：
+一条命令、不选 runtime——带退避重试与跨 runtime 兜底的最简开启：
 
 ```sh
 python -m agent_session_control session create --cwd /path/to/project \
@@ -111,7 +113,7 @@ with_mcp = build_create_plan(
 print(with_mcp.to_dict())  # 脱敏投影：无密钥值、无密钥 argv
 # 真实值只走 plan.env（子进程用）；argv 只带 ${NAME} 引用（claude）或 env_vars 转发名（codex）。
 
-print(runtime_profile("cursor"))  # 能力、中断键、局限
+print(runtime_profile("cursor"))  # 能力、中断键、限制
 ```
 
 ```python
@@ -166,7 +168,7 @@ JSON 命令行（stdout 为机器信封；ACP 拥有自己独立的 stdout）：
 
 ```sh
 python -m agent_session_control version --json
-# {"ok": true, "data": {"package": "agent-session-control", "version": "0.1.4", ...}, "error": null, "meta": {...}}
+# {"ok": true, "data": {"package": "agent-session-control", "version": "0.1.5", ...}, "error": null, "meta": {...}}
 
 python -m agent_session_control plan create --runtime codex --cwd /tmp/demo-proj --json
 # {"ok": true, "data": {"dry_run": true, "status": "planned",
@@ -210,31 +212,31 @@ Headless 证明：对真实已安装 CLI 的一次性 stdio fixture
 模型权益。缺失的登录/配额会作为明确限制返回，不算通过。
 
 配套 Skill：使用本库的 agent 应安装
-[`agent-session-control`](https://github.com/x0c/agent-session-control/blob/v0.1.4/skills/agent-session-control/SKILL.md)
-（[`references/mcp.md`](https://github.com/x0c/agent-session-control/blob/v0.1.4/skills/agent-session-control/references/mcp.md)），
+[`agent-session-control`](https://github.com/x0c/agent-session-control/blob/v0.1.5/skills/agent-session-control/SKILL.md)
+（[`references/mcp.md`](https://github.com/x0c/agent-session-control/blob/v0.1.5/skills/agent-session-control/references/mcp.md)），
 随 wheel 发布于 `agent_session_control/skills/agent-session-control`：
 
 ```sh
-npx skills add x0c/agent-session-control@v0.1.4 --skill agent-session-control
+npx skills add x0c/agent-session-control@v0.1.5 --skill agent-session-control
 ```
 
-该 Skill 只教授既有 JSON CLI 生命周期（plan/host/observe/release），不新增生命周期。
+该 Skill 仅说明既有 JSON CLI 生命周期（plan/host/observe/release），不新增生命周期。
 
 ## 相关工具
 
 | 工具 | 角色 | 关系 |
 |---|---|---|
-| [SessKit](https://github.com/x0c/sesskit) | 原生历史观测（`history` extra，固定 wheel `v0.3.2`） | 以显式固定安装消费；永不 vendored |
-| [agent-client-protocol](https://github.com/agentclientprotocol/agent-client-protocol) | ACP 线协议 + Python SDK（`acp` extra，`>=0.12.1,<0.13`） | 从 PyPI 消费；适配器每次调用服务一个运行时 |
+| [SessKit](https://github.com/x0c/sesskit) | 原生历史观测（`history` extra，固定 wheel `v0.3.2`） | 作为显式固定依赖安装；不内置源码（vendored） |
+| [agent-client-protocol](https://github.com/agentclientprotocol/agent-client-protocol) | ACP 线协议 + Python SDK（`acp` extra，`>=0.12.1,<0.13`） | 从 PyPI 安装；适配器每次调用服务一个运行时 |
 | `tmux` | 默认终端后端（macOS/Linux） | 外部依赖；CI 按 OS 安装 |
 
-## 局限
+## 限制
 
 - Cursor、Pi 与 Antigravity 只从持久配置文件读 MCP 服务，按会话 `mcp_servers=` 会以 `unsupported` 在启动前直接拒绝，不静默丢弃；`agy acp` 由 `agy` CLI 原生提供。
 - OpenCode 按会话 MCP 仅当启动方拥有 server 时生效，常驻后台服务会忽略它；通道只走私有进程环境变量，1.19.5 上文档可解析（`debug config`、`mcp list`），无需任何旗标（旧版 `--standalone` 已不存在），但 live 投递尚未在 1.19.5 上复验。
-- Claude Code 与 Codex CLI 在陌生目录首次启动会弹工作区/目录信任对话框（Claude 默认高亮「No, exit」）；库检测到对话框会拒绝注入，新目录首轮提交需一次性信任确认（宿主钩子或人工）。确认后各运行时自行记住；Claude 的 headless `-p` 模式跳过该对话框。完全未初始化的 Claude 配置还会先出首启引导页（主题选择、登录方式选择），同样独占键盘；检测到引导页会确定性拒绝（运行落 `failed`、错误码 `startup_dialog`，附可操作提示），而不是把提示词打进引导向导。
+- Claude Code 与 Codex CLI 在陌生目录首次启动会弹工作区/目录信任对话框（Claude 默认高亮「No, exit」）；库检测到对话框会拒绝注入，新目录首轮提交需一次性信任确认（宿主钩子或人工）。确认后各运行时自行记住；Claude 的 headless `-p` 模式跳过该对话框。完全未初始化的 Claude 配置还会先出首启引导页（主题选择、登录方式选择），同样独占键盘；检测到引导页会明确拒绝（运行落 `failed`、错误码 `startup_dialog`，附可操作提示），而不是把提示词打进引导向导。
 - `completed` 只表示关联回合结束，不表示任务通过验收；缺失用量保持 `null`。
-- 真实控制会消耗模型配额，需要可执行文件与登录。一次性项目/状态目录只隔离控制状态：托管仍可能在运行时标准位置留下原生历史，`close_session` 永不删除原生历史。
+- 真实控制会消耗模型配额，需要可执行文件与登录。一次性项目/状态目录只隔离控制状态：托管仍可能在运行时标准位置留下原生历史，`close_session` 不会删除原生历史。
 
 ## 开发检查
 

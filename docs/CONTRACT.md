@@ -1,6 +1,6 @@
 # Shared implementation contract
 
-Status: implementation boundary for 0.1.4 (superseded-turn settlement, atomic queued cancellation, message withdrawal, and target-wait message handling), 2026-11-20; verified by the
+Status: implementation boundary for 0.1.5 (host-supplied terminal server binding on top of the 0.1.4 superseded-turn settlement, atomic queued cancellation, message withdrawal and target-wait message handling), 2026-12-02; verified by the
 release gate (see README). Later changes keep this contract backward
 compatible or bump the version.
 
@@ -96,4 +96,4 @@ those requirements.
 
 ## Source-host integration
 
-Replace generic mechanisms with imports/delegation to the independent package. Keep legacy names/exports as thin compatibility facades where existing callers/tests depend on them. The host injects its state root, actor/marker namespace, auto-approval policy and managed identity preparation; the library never infers these from host-prefixed environment variables. Preserve existing query/plan read-only contracts, tmux/socket ownership, working/waiting protection and live input behavior. Do not implement a new runtime parser or route ordinary host control through an ACP subprocess.
+Replace generic mechanisms with imports/delegation to the independent package. Keep legacy names/exports as thin compatibility facades where existing callers/tests depend on them. The host injects its state root, actor/marker namespace, auto-approval policy and managed identity preparation; the library never infers these from host-prefixed environment variables. Preserve existing query/plan read-only contracts, tmux/socket ownership, working/waiting protection and live input behavior. A host that already owns a long-lived tmux server consumes `terminal.TmuxBackend` with a `ServerBinding` (existing socket name, its own interactive call budget, and its existing per-pane lock file path) instead of keeping a second input/liveness implementation; the binding is a client attachment, never ownership of the host's panes. Do not implement a new runtime parser or route ordinary host control through an ACP subprocess.

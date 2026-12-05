@@ -221,7 +221,6 @@ fn acp_stdio_refuses_non_mcp_and_serves_v1_and_v2() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-
 #[test]
 fn run_list_status_result_and_legacy_root_readonly_compatibility() {
     let root = temp_dir("run-query");
@@ -259,8 +258,14 @@ fn run_list_status_result_and_legacy_root_readonly_compatibility() {
     running_initial.insert("delivery".into(), json!("input_submitted"));
     running_initial.insert("execution".into(), json!("running"));
     let running_id = store
-        .create("pi:caller", "req-running-1", &json!({"prompt": "hi"}), &running_initial)
-        .unwrap().0["run_id"]
+        .create(
+            "pi:caller",
+            "req-running-1",
+            &json!({"prompt": "hi"}),
+            &running_initial,
+        )
+        .unwrap()
+        .0["run_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -275,8 +280,14 @@ fn run_list_status_result_and_legacy_root_readonly_compatibility() {
         json!({"final_response": "all good", "outcome_evidence": "history"}),
     );
     let done_id = store
-        .create("pi:caller", "req-done-1", &json!({"prompt": "bye"}), &done_initial)
-        .unwrap().0["run_id"]
+        .create(
+            "pi:caller",
+            "req-done-1",
+            &json!({"prompt": "bye"}),
+            &done_initial,
+        )
+        .unwrap()
+        .0["run_id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -330,13 +341,7 @@ fn run_list_status_result_and_legacy_root_readonly_compatibility() {
     assert_eq!(env["data"]["run"]["execution"], "running");
 
     let (code, stdout, _) = run_cli(&[
-        "run",
-        "result",
-        "--root",
-        root_str,
-        "--run-id",
-        &done_id,
-        "--json",
+        "run", "result", "--root", root_str, "--run-id", &done_id, "--json",
     ]);
     assert_eq!(code, 0);
     let env: Value = serde_json::from_str(&stdout).unwrap();

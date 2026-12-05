@@ -807,10 +807,7 @@ fn cmd_session_list(
         "returned": returned,
         "next_cursor": page.get("next_cursor").cloned().unwrap_or(Value::Null),
     });
-    if returned == 0
-        && !ctrl.sessions().exists()
-        && ctrl.run_store().is_ok_and(|s| s.exists())
-    {
+    if returned == 0 && !ctrl.sessions().exists() && ctrl.run_store().is_ok_and(|s| s.exists()) {
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
                 "note".into(),
@@ -1026,9 +1023,9 @@ fn cmd_run_list(
     }
     let limit = limit.clamp(1, 500);
     let offset = match cursor {
-        Some(raw) => raw.parse::<usize>().map_err(|_| {
-            ControlError::usage(format!("Invalid --cursor value: {raw:?}."))
-        })?,
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ControlError::usage(format!("Invalid --cursor value: {raw:?}.")))?,
         None => 0,
     };
     let ctrl = build_controller(root, namespace);

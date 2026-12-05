@@ -420,11 +420,7 @@ impl RunStore {
         }
         let total = matched.len();
         let page = if offset < total {
-            matched
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .collect()
+            matched.into_iter().skip(offset).take(limit).collect()
         } else {
             Vec::new()
         };

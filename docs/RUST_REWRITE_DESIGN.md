@@ -189,5 +189,15 @@ with `pyproject.toml` during M1–M4:
   all `session`/`run` CLI commands (including `--follow` JSONL). Verified 24
   Rust tests, 31/31 black-box CLI parity & Python↔Rust SQLite interop tests,
   `cargo fmt` & strict `clippy` clean.
-- [ ] **M4**: `asc-acp` ACP v1 stdio adapter (`schema-v1.27.0`).
+- [x] **M4**: Implemented dual-stack `crates/asc-acp` stdio server supporting
+  both **ACP v1 (Latest stable, `schema-v1.27.0`)** and **ACP v2 (Preview,
+  Nov 2026 spec)** side-by-side behind `SessionController`: per-connection
+  `initialize` version negotiation (`-32022` on mismatch), v2 role-agnostic
+  `info`/`capabilities` with object markers `{}` and explicit
+  `session.mcp.stdio`, immediate v2 `session/prompt` insertion ack
+  (`{messageId}` + `idempotencyKey` + `user_message`/`state_update`), v2
+  `session/resume` `replayFrom` + `replay_complete`, strict
+  `-32600`/`-32601`/`-32602`/`-32002` errors, and v1 `require_stdio_mcp_baseline`
+  refusal for `cursor`/`pi`/`antigravity`. Verified 27 Rust tests + 35/35
+  black-box CLI/stdio parity tests, `cargo fmt` & strict `clippy` clean.
 - [ ] **M5**: CI/release workflows, consumer cutover, and Python retirement.

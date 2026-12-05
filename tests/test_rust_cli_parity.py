@@ -308,3 +308,69 @@ def test_cross_language_sqlite_store_interoperability(tmp_path: Path) -> None:
     assert rs_wait.returncode == 0
     wait_env = json.loads(rs_wait.stdout)
     assert wait_env["data"]["run"]["state"] == "interrupted"
+
+
+@pytest.mark.parametrize("runtime", ["cursor", "pi", "antigravity"])
+def test_acp_stdio_refuses_non_mcp_baseline_runtimes(tmp_path: Path, runtime: str) -> None:
+    root = tmp_path / "acp-refuse"
+    args = ("acp", "--runtime", runtime, "--root", str(root))
+    py = _run_py(*args)
+    rs = _run_rs(*args)
+    assert py.returncode == 2 and rs.returncode == 2
+    assert py.stdout == "" and rs.stdout == "", "refused ACP serve must emit zero stdout bytes"
+    assert "stdio MCP" in rs.stderr
+
+
+def test_acp_real_stdio_v1_and_v2_handshake(tmp_path: Path) -> None:
+    if not RUST_BIN.exists():
+        pytest.skip("Rust binary not built")
+    root = tmp_path / "acp-stdio"
+
+    # Real stdio v1 handshake + session/list
+    v1_in = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}})
+        + "\n"
+    )
+    proc_v1 = subprocess.run(
+        [str(RUST_BIN), "acp", "--runtime", "codex", "--root", str(root)],
+        input=v1_in,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_v1.returncode == 0, proc_v1.stderr
+    lines_v1 = [json.loads(line) for line in proc_v1.stdout.strip().splitlines()]
+    assert len(lines_v1) == 2
+    assert lines_v1[0]["result"]["protocolVersion"] == 1
+    assert lines_v1[0]["result"]["agentCapabilities"]["loadSession"] is True
+    assert lines_v1[1]["result"]["sessions"] == []
+
+    # Real stdio v2 (Preview) negotiation + session/list + removed session/load -> -32601
+    v2_in = (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": 2, "info": {"name": "test-client", "version": "1.0"}, "capabilities": {}},
+            }
+        )
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "ses_x"}})
+        + "\n"
+    )
+    proc_v2 = subprocess.run(
+        [str(RUST_BIN), "acp", "--runtime", "codex", "--root", str(root)],
+        input=v2_in,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_v2.returncode == 0, proc_v2.stderr
+    lines_v2 = [json.loads(line) for line in proc_v2.stdout.strip().splitlines()]
+    assert len(lines_v2) == 2
+    assert lines_v2[0]["result"]["protocolVersion"] == 2
+    assert lines_v2[0]["result"]["capabilities"]["session"]["mcp"]["stdio"] == {}
+    assert lines_v2[1]["error"]["code"] == -32601

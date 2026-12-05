@@ -72,6 +72,7 @@ dependencies = [
  "asc-core",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

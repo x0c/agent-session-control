@@ -536,7 +536,7 @@ fn cmd_doctor(root: Option<&str>, namespace: &str) -> Value {
         },
         "implementation": "rust",
         "extras": {
-            "acp": format!("planned ({})", asc_acp::ACP_SCHEMA_BASELINE),
+            "acp": "installed",
             "history": if sesskit_core_linked() { "installed" } else { "missing" },
         },
         "engine": "available",
@@ -1155,13 +1155,28 @@ fn run() -> i32 {
                 Err(err) => emit_error(&err),
             },
         },
-        Commands::Acp { .. } => {
-            let _ = writeln!(
-                io::stderr(),
-                "{PACKAGE_NAME} acp: ACP v1 stdio server is scheduled for Milestone M4 ({})",
-                asc_acp::ACP_SCHEMA_BASELINE
-            );
-            1
+        Commands::Acp {
+            runtime,
+            root,
+            namespace,
+            actor,
+        } => {
+            let ctrl = build_controller(root.as_deref(), &namespace);
+            if let Err(err) = asc_acp::require_stdio_mcp_baseline(&ctrl, &runtime) {
+                let _ = writeln!(io::stderr(), "acp: {}", err.message);
+                if let Some(ref hint) = err.hint {
+                    let _ = writeln!(io::stderr(), "acp: hint: {hint}");
+                }
+                return err.cli_exit_code();
+            }
+            if let Err(err) = asc_acp::serve_stdio(&ctrl, &runtime, &actor) {
+                let _ = writeln!(io::stderr(), "acp: {}", err.message);
+                if let Some(ref hint) = err.hint {
+                    let _ = writeln!(io::stderr(), "acp: hint: {hint}");
+                }
+                return err.cli_exit_code();
+            }
+            0
         }
     }
 }

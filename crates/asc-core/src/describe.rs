@@ -373,6 +373,70 @@ pub fn command_catalog() -> Vec<CommandSpec> {
             examples: vec!["run interrupt --run-id run_abc".into()],
         },
         CommandSpec {
+            command: "run list".into(),
+            summary: "List durable runs in the control store (unsettled by default; read-only).".into(),
+            risk: "read".into(),
+            params: vec![
+                arg_json(),
+                arg_root(),
+                arg_namespace(),
+                param(
+                    "--session-id",
+                    false,
+                    None,
+                    Value::Null,
+                    "Filter by session_id or session_ref.",
+                ),
+                param(
+                    "--execution",
+                    false,
+                    Some(&["queued", "running", "completed", "failed", "interrupted", "unknown"]),
+                    Value::Null,
+                    "Filter by execution state.",
+                ),
+                param(
+                    "--all",
+                    false,
+                    None,
+                    json!(false),
+                    "Include settled runs in addition to unsettled runs.",
+                ),
+                param(
+                    "--limit",
+                    false,
+                    None,
+                    json!(50),
+                    "Maximum runs to return per page (1-500).",
+                ),
+                param(
+                    "--cursor",
+                    false,
+                    None,
+                    Value::Null,
+                    "Pagination cursor from a previous run list response.",
+                ),
+            ],
+            examples: vec![
+                "run list --json".into(),
+                "run list --root ~/.config/corral/control --json".into(),
+                "run list --all --limit 20 --json".into(),
+            ],
+        },
+        CommandSpec {
+            command: "run status".into(),
+            summary: "Inspect the current stored status record for one durable run (read-only).".into(),
+            risk: "read".into(),
+            params: vec![arg_json(), arg_root(), arg_namespace(), arg_run_id()],
+            examples: vec!["run status --run-id run_abc --json".into()],
+        },
+        CommandSpec {
+            command: "run result".into(),
+            summary: "Read the projected outcome/result for one durable run (read-only).".into(),
+            risk: "read".into(),
+            params: vec![arg_json(), arg_root(), arg_namespace(), arg_run_id()],
+            examples: vec!["run result --run-id run_abc --json".into()],
+        },
+        CommandSpec {
             command: "acp".into(),
             summary: "Serve one runtime as an ACP agent over stdio (protocol-only stdout).".into(),
             risk: "serve".into(),
@@ -409,8 +473,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_has_14_commands() {
-        assert_eq!(command_catalog().len(), 14);
+    fn catalog_has_17_commands() {
+        assert_eq!(command_catalog().len(), 17);
     }
 
     #[test]

@@ -43,7 +43,7 @@ fn version_describe_and_doctor_work_readonly() {
     let (code, stdout, _) = run_cli(&["describe", "--json"]);
     assert_eq!(code, 0);
     let env: Value = serde_json::from_str(&stdout).expect("json");
-    assert_eq!(env["data"]["commands"].as_array().map(Vec::len), Some(14));
+    assert_eq!(env["data"]["commands"].as_array().map(Vec::len), Some(17));
 
     let root = temp_dir("doctor").join("never-created");
     let (code, stdout, _) = run_cli(&["doctor", "--root", root.to_str().unwrap(), "--json"]);
@@ -217,6 +217,152 @@ fn acp_stdio_refuses_non_mcp_and_serves_v1_and_v2() {
         json!({})
     );
     assert_eq!(lines[1]["result"]["sessions"], json!([]));
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+
+#[test]
+fn run_list_status_result_and_legacy_root_readonly_compatibility() {
+    let root = temp_dir("run-query");
+    let root_str = root.to_str().unwrap();
+
+    // 1. Empty root: run list succeeds read-only and never creates runs.sqlite3.
+    let (code, stdout, _) = run_cli(&["run", "list", "--root", root_str, "--json"]);
+    assert_eq!(code, 0);
+    let env: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env["ok"], true);
+    assert_eq!(env["data"]["returned"], 0);
+    assert_eq!(env["data"]["total"], 0);
+    assert!(!root.join("runs.sqlite3").exists());
+
+    // 2. Unknown run status/result returns exit 3 (not_found) without creating storage.
+    let (code, stdout, _) = run_cli(&[
+        "run",
+        "status",
+        "--root",
+        root_str,
+        "--run-id",
+        "run_missing",
+        "--json",
+    ]);
+    assert_eq!(code, 3);
+    let env: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "not_found");
+
+    // 3. Seed a legacy Corral-style runs.sqlite3 (without sessions.sqlite3).
+    let store = asc_core::store::RunStore::new(Some(root.clone()), Some("default"), None).unwrap();
+    let mut running_initial = serde_json::Map::new();
+    running_initial.insert("runtime".into(), json!("pi"));
+    running_initial.insert("session_ref".into(), json!("pi:abc12345"));
+    running_initial.insert("delivery".into(), json!("input_submitted"));
+    running_initial.insert("execution".into(), json!("running"));
+    let running_id = store
+        .create("pi:caller", "req-running-1", &json!({"prompt": "hi"}), &running_initial)
+        .unwrap().0["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut done_initial = serde_json::Map::new();
+    done_initial.insert("runtime".into(), json!("codex"));
+    done_initial.insert("session_ref".into(), json!("codex:done9999"));
+    done_initial.insert("delivery".into(), json!("native_recorded"));
+    done_initial.insert("execution".into(), json!("completed"));
+    done_initial.insert(
+        "result".into(),
+        json!({"final_response": "all good", "outcome_evidence": "history"}),
+    );
+    let done_id = store
+        .create("pi:caller", "req-done-1", &json!({"prompt": "bye"}), &done_initial)
+        .unwrap().0["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert!(root.join("runs.sqlite3").exists());
+    assert!(!root.join("sessions.sqlite3").exists());
+
+    // 4. Default run list returns unsettled runs only (running_id).
+    let (code, stdout, _) = run_cli(&["run", "list", "--root", root_str, "--json"]);
+    assert_eq!(code, 0);
+    let env: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env["data"]["returned"], 1);
+    assert_eq!(env["data"]["total"], 1);
+    assert_eq!(env["data"]["runs"][0]["run_id"], running_id);
+
+    // 5. run list --all returns both runs; --session-id filters by session_ref.
+    let (code, stdout, _) = run_cli(&["run", "list", "--root", root_str, "--all", "--json"]);
+    assert_eq!(code, 0);
+    let env: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env["data"]["total"], 2);
+
+    let (code, stdout, _) = run_cli(&[
+        "run",
+        "list",
+        "--root",
+        root_str,
+        "--all",
+        "--session-id",
+        "codex:done9999",
+        "--json",
+    ]);
+    assert_eq!(code, 0);
+    let env: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env["data"]["returned"], 1);
+    assert_eq!(env["data"]["runs"][0]["run_id"], done_id);
+
+    // 6. run status & run result return structured envelopes.
+    let (code, stdout, _) = run_cli(&[
+        "run",
+        "status",
+        "--root",
+        root_str,
+        "--run-id",
+        &running_id,
+        "--json",
+    ]);
+    assert_eq!(code, 0);
+    let env: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env["data"]["run_id"], running_id);
+    assert_eq!(env["data"]["settled"], false);
+    assert_eq!(env["data"]["run"]["execution"], "running");
+
+    let (code, stdout, _) = run_cli(&[
+        "run",
+        "result",
+        "--root",
+        root_str,
+        "--run-id",
+        &done_id,
+        "--json",
+    ]);
+    assert_eq!(code, 0);
+    let env: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env["data"]["run_id"], done_id);
+    assert_eq!(env["data"]["settled"], true);
+    assert_eq!(env["data"]["result"]["state"], "completed");
+    assert_eq!(env["data"]["result"]["final_response"], "all good");
+
+    // 7. session list on runs-only root stays read-only and emits a clear note.
+    let (code, stdout, _) = run_cli(&["session", "list", "--root", root_str, "--json"]);
+    assert_eq!(code, 0);
+    let env: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(env["data"]["returned"], 0);
+    assert!(env["data"]["note"]
+        .as_str()
+        .unwrap_or("")
+        .contains("runs.sqlite3"));
+    assert!(!root.join("sessions.sqlite3").exists());
+
+    // 8. describe exposes run list, run status, run result.
+    for cmd in ["run list", "run status", "run result"] {
+        let (code, stdout, _) = run_cli(&["describe", "--command", cmd, "--json"]);
+        assert_eq!(code, 0, "describe failed for {cmd}");
+        let env: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(env["ok"], true);
+    }
 
     let _ = std::fs::remove_dir_all(root);
 }

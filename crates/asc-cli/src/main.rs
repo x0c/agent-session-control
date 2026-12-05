@@ -256,6 +256,44 @@ enum RunCommands {
         #[arg(long = "run-id")]
         run_id: String,
     },
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
+        #[arg(long)]
+        execution: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        #[arg(long = "run-id")]
+        run_id: String,
+    },
+    Result {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        root: Option<String>,
+        #[arg(long, default_value = "default")]
+        namespace: String,
+        #[arg(long = "run-id")]
+        run_id: String,
+    },
 }
 
 fn meta_extra() -> Map<String, Value> {
@@ -764,11 +802,25 @@ fn cmd_session_list(
         .cloned()
         .unwrap_or_default();
     let returned = sessions.len();
-    Ok(json!({
+    let mut out = json!({
         "sessions": sessions,
         "returned": returned,
         "next_cursor": page.get("next_cursor").cloned().unwrap_or(Value::Null),
-    }))
+    });
+    if returned == 0
+        && !ctrl.sessions().exists()
+        && ctrl.run_store().is_ok_and(|s| s.exists())
+    {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "note".into(),
+                Value::String(
+                    "No sessions.sqlite3 found in this control root, though runs.sqlite3 exists; use 'agent-session-control run list' to inspect stored runs.".into(),
+                ),
+            );
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -949,6 +1001,87 @@ fn cmd_run_interrupt(
         "next_commands": [
             format!("{PACKAGE_NAME} run wait --run-id {rid} --timeout 60"),
         ],
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_run_list(
+    root: Option<&str>,
+    namespace: &str,
+    session_id: Option<&str>,
+    execution: Option<&str>,
+    include_settled: bool,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<Value, ControlError> {
+    if let Some(exec) = execution {
+        if !matches!(
+            exec,
+            "queued" | "running" | "completed" | "failed" | "interrupted" | "unknown"
+        ) {
+            return Err(ControlError::usage(format!(
+                "Unknown --execution value: {exec}."
+            )));
+        }
+    }
+    let limit = limit.clamp(1, 500);
+    let offset = match cursor {
+        Some(raw) => raw.parse::<usize>().map_err(|_| {
+            ControlError::usage(format!("Invalid --cursor value: {raw:?}."))
+        })?,
+        None => 0,
+    };
+    let ctrl = build_controller(root, namespace);
+    let store = ctrl.run_store()?;
+    let include_settled = include_settled || execution.is_some();
+    let (runs, total) = store.list_runs(include_settled, session_id, execution, limit, offset)?;
+    let returned = runs.len();
+    let next_cursor = if offset + returned < total {
+        Some((offset + returned).to_string())
+    } else {
+        None
+    };
+    Ok(json!({
+        "runs": runs,
+        "returned": returned,
+        "total": total,
+        "include_settled": include_settled,
+        "next_cursor": next_cursor,
+    }))
+}
+
+fn cmd_run_status(
+    root: Option<&str>,
+    namespace: &str,
+    run_id: &str,
+) -> Result<Value, ControlError> {
+    let rid = validate_key(run_id, "--run-id")?;
+    let ctrl = build_controller(root, namespace);
+    let store = ctrl.run_store()?;
+    let record = store.get(&rid, false)?;
+    let settled = is_settled(record.get("execution").and_then(Value::as_str));
+    Ok(json!({
+        "run_id": rid,
+        "settled": settled,
+        "run": record,
+    }))
+}
+
+fn cmd_run_result(
+    root: Option<&str>,
+    namespace: &str,
+    run_id: &str,
+) -> Result<Value, ControlError> {
+    let rid = validate_key(run_id, "--run-id")?;
+    let ctrl = build_controller(root, namespace);
+    let store = ctrl.run_store()?;
+    let record = store.get(&rid, false)?;
+    let settled = is_settled(record.get("execution").and_then(Value::as_str));
+    let result = LocalController::record_to_result(&rid, &record);
+    Ok(json!({
+        "run_id": rid,
+        "settled": settled,
+        "result": result,
     }))
 }
 
@@ -1151,6 +1284,45 @@ fn run() -> i32 {
                 namespace,
                 run_id,
             } => match cmd_run_interrupt(root.as_deref(), &namespace, &run_id) {
+                Ok(data) => emit_ok(data, json),
+                Err(err) => emit_error(&err),
+            },
+            RunCommands::List {
+                json,
+                root,
+                namespace,
+                session_id,
+                execution,
+                all,
+                limit,
+                cursor,
+            } => match cmd_run_list(
+                root.as_deref(),
+                &namespace,
+                session_id.as_deref(),
+                execution.as_deref(),
+                all,
+                limit,
+                cursor.as_deref(),
+            ) {
+                Ok(data) => emit_ok(data, json),
+                Err(err) => emit_error(&err),
+            },
+            RunCommands::Status {
+                json,
+                root,
+                namespace,
+                run_id,
+            } => match cmd_run_status(root.as_deref(), &namespace, &run_id) {
+                Ok(data) => emit_ok(data, json),
+                Err(err) => emit_error(&err),
+            },
+            RunCommands::Result {
+                json,
+                root,
+                namespace,
+                run_id,
+            } => match cmd_run_result(root.as_deref(), &namespace, &run_id) {
                 Ok(data) => emit_ok(data, json),
                 Err(err) => emit_error(&err),
             },

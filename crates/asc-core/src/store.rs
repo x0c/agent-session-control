@@ -186,7 +186,7 @@ impl RunStore {
     fn open_read(&self) -> Result<Connection, ControlError> {
         if !self.path.is_file() {
             return Err(ControlError::not_found("No delegation runs exist yet.").with_hint(
-                "Runs are created by run submit in this --root/--namespace; there is no run listing command.",
+                "Runs are created by run submit in this --root/--namespace; use run list to inspect existing runs.",
             ));
         }
         let conn = Connection::open_with_flags(
@@ -295,7 +295,7 @@ impl RunStore {
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => {
                 ControlError::not_found(format!("Unknown run: {run_id}")).with_hint(
-                    "Run ids are issued by run submit and recorded in the control state; there is no run listing command.",
+                    "Run ids are issued by run submit and recorded in the control state; use run list to inspect existing runs.",
                 )
             }
             other => map_sqlite_err(other),
@@ -375,6 +375,60 @@ impl RunStore {
             }
         }
         Ok(out)
+    }
+
+    /// Read-only paginated run listing (newest first). Never creates or mutates storage.
+    pub fn list_runs(
+        &self,
+        include_settled: bool,
+        session_id: Option<&str>,
+        execution: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, usize), ControlError> {
+        if !self.exists() {
+            return Ok((Vec::new(), 0));
+        }
+        let conn = self.open_read()?;
+        let mut stmt = conn
+            .prepare("SELECT data FROM runs ORDER BY created_at DESC")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(map_sqlite_err)?;
+        let mut matched = Vec::new();
+        for row in rows {
+            let raw = row.map_err(map_sqlite_err)?;
+            let data = Self::decode_data(&raw)?;
+            let exec = data.get("execution").and_then(Value::as_str);
+            if !include_settled && is_settled(exec) {
+                continue;
+            }
+            if let Some(want_exec) = execution {
+                if exec != Some(want_exec) {
+                    continue;
+                }
+            }
+            if let Some(want_sid) = session_id {
+                let sid = data.get("session_id").and_then(Value::as_str);
+                let sref = data.get("session_ref").and_then(Value::as_str);
+                if sid != Some(want_sid) && sref != Some(want_sid) {
+                    continue;
+                }
+            }
+            matched.push(data);
+        }
+        let total = matched.len();
+        let page = if offset < total {
+            matched
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((page, total))
     }
 
     pub fn create(

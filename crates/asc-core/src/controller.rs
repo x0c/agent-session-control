@@ -372,7 +372,7 @@ impl LocalController {
         HistoryObserver::new(&self.marker_namespace)
     }
 
-    fn record_to_result(run_id: &str, record: &Value) -> RunResult {
+    pub fn record_to_result(run_id: &str, record: &Value) -> RunResult {
         let state = match record.get("execution").and_then(Value::as_str) {
             Some("completed") => RunState::Completed,
             Some("failed") => RunState::Failed,

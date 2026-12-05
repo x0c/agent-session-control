@@ -653,13 +653,16 @@ def test_real_tmux_echo_round_trip(tmp_path):
 
 
 def test_antigravity_end_to_end_plan_run_observe_and_load_history(tmp_path):
-    """Built-in antigravity profile + SessKit 0.3.2 observer run end to end."""
+    """Built-in antigravity profile + native SessKit CLI observer run end to end."""
     import json
     from pathlib import Path
 
-    from agent_session_control.history import HistoryObserver
+    from agent_session_control.history import HistoryObserver, sesskit_available
     from agent_session_control.runtime import build_create_plan, build_resume_plan, default_registry
     from agent_session_control.store import RunStore
+
+    if not sesskit_available():
+        pytest.skip("standalone native sesskit CLI is required for Antigravity E2E observation")
 
     async def go():
         root = str(tmp_path / "control")

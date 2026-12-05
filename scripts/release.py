@@ -29,7 +29,6 @@ from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXPECTED_VERSION = "0.1.5"
-SESSKIT_WHEEL_URL = "https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl"
 
 
 def run(label: str, *argv: str, cwd: str = ROOT) -> None:
@@ -163,7 +162,7 @@ def _check_wheel(wheel: str) -> None:
         requires = next((line for line in meta.splitlines() if line.startswith("Requires-Python:")), "")
         if ">=3.10" not in requires or "<3.15" not in requires:
             raise SystemExit(f"wheel METADATA bad Requires-Python {requires!r}")
-        if "sesskit" not in meta or "agent-client-protocol" not in meta:
+        if "Provides-Extra: history" not in meta or "agent-client-protocol" not in meta:
             raise SystemExit("wheel METADATA must name both extras")
         expected = _skill_source_files()
         required = ["SKILL.md", os.path.join("references", "mcp.md")]
@@ -315,14 +314,15 @@ def _clean_extra_install(wheel: str) -> None:
         venv_python = _venv_python(tmp)
         _pip(
             venv_python,
-            SESSKIT_WHEEL_URL,
             f"agent-session-control[history,acp] @ {_wheel_file_uri(wheel)}",
         )
         run(
             "extra-imports",
             venv_python,
             "-c",
-            "import sesskit, acp, agent_session_control.acp;print('extras ok', sesskit.__version__)",
+            "import acp, agent_session_control.acp; "
+            "from agent_session_control.history import sesskit_available; "
+            "print('extras ok', sesskit_available())",
             cwd=tmp,
         )
         _check_version_envelope(venv_python, tmp)

@@ -372,16 +372,10 @@ def _bind_by_marker_evidence(
     Never binds on recency, title or mtime alone.
     """
     runtime = row.get("runtime", "")
+    from agent_session_control.history import list_native_sessions, load_native_conversation
+
     try:
-        from sesskit.registry import default_registry, load_session_conversation  # pyrefly: ignore[missing-import]
-    except ImportError:
-        return None
-    try:
-        parser = default_registry().get(runtime)
-    except Exception:
-        return None
-    try:
-        sessions = parser.scan_sessions(limit, keep_ids=None)
+        sessions = list_native_sessions(runtime, limit=limit)
     except Exception:
         return None
     namespaces = (marker_namespace, *legacy_namespaces)
@@ -404,13 +398,15 @@ def _bind_by_marker_evidence(
     candidates.sort(key=_mtime, reverse=True)
     for candidate in candidates[:limit]:
         try:
-            conversation = load_session_conversation(dict(candidate))
+            conversation = load_native_conversation(dict(candidate), fallback_runtime=runtime)
         except Exception:
             continue
         for message in conversation:
-            if getattr(message, "role", None) != "user":
+            role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+            if role != "user":
                 continue
-            run_id = _marker_run_for_session(getattr(message, "text", None), namespaces, row["id"], run_store)
+            text = message.get("text") if isinstance(message, dict) else getattr(message, "text", None)
+            run_id = _marker_run_for_session(text, namespaces, row["id"], run_store)
             if run_id is None:
                 continue
             native_id = candidate.get("id") or row.get("native_id")
@@ -1635,7 +1631,9 @@ class LocalController:
         if not row.get("history_path"):
             raise ControlError("history_missing", "this session has no bound native history yet")
         try:
-            snapshot = self.history.load_snapshot({"path": row["history_path"], "source": row["runtime"]})
+            snapshot = self.history.load_snapshot(
+                {"id": row.get("native_id"), "path": row["history_path"], "source": row["runtime"]}
+            )
         except Exception as exc:
             raise ControlError(getattr(exc, "code", "history_unavailable"), getattr(exc, "message", str(exc))) from exc
         from agent_session_control.history import project_event
@@ -1810,7 +1808,11 @@ def build_hooks(
         would mistake every initial materialization for a replacement.
         """
         handle_id = f"obs_{uuid.uuid4().hex[:12]}"
-        session = {"path": binding.get("history_path"), "source": binding.get("runtime", "")}
+        session = {
+            "id": binding.get("native_id"),
+            "path": binding.get("history_path"),
+            "source": binding.get("runtime", ""),
+        }
         try:
             reader = observer.open_reader(session)
         except Exception:
@@ -1829,7 +1831,11 @@ def build_hooks(
         """
         handle = handles[handle_id]
         binding = handle["binding"]
-        session = {"path": binding.get("history_path"), "source": binding.get("runtime", "")}
+        session = {
+            "id": binding.get("native_id"),
+            "path": binding.get("history_path"),
+            "source": binding.get("runtime", ""),
+        }
         reader = handle.get("reader")
         if reader is None:
             try:
@@ -1865,7 +1871,13 @@ def build_hooks(
 
     def baseline_of(binding: dict) -> int:
         try:
-            value = observer.baseline_seq({"path": binding.get("history_path"), "source": binding.get("runtime", "")})
+            value = observer.baseline_seq(
+                {
+                    "id": binding.get("native_id"),
+                    "path": binding.get("history_path"),
+                    "source": binding.get("runtime", ""),
+                }
+            )
         except Exception:
             return -1
         return value if isinstance(value, int) else -1

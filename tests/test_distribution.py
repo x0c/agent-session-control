@@ -22,7 +22,6 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 EXPECTED_VERSION = "0.1.5"
-SESSKIT_WHEEL_URL = "https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl"
 
 
 def _read_version_from_pyproject() -> str:
@@ -83,15 +82,17 @@ def test_project_urls_present() -> None:
 
 
 def test_extras_parse() -> None:
+    dist_meta = metadata.distribution("agent-session-control").metadata
+    provided = set(dist_meta.get_all("Provides-Extra") or ())
+    assert {"history", "acp"} <= provided
     reqs = metadata.requires("agent-session-control") or []
+    assert not any("sesskit" in r for r in reqs), "legacy Python sesskit must not be required"
     by_extra: dict[str, list[str]] = {}
     for req in reqs:
         if "extra ==" in req:
             extra = req.split("extra ==")[1].strip(" '\"),;")
             by_extra.setdefault(extra, []).append(req)
-    assert "history" in by_extra
     assert "acp" in by_extra
-    assert any("sesskit" in r for r in by_extra["history"])
     assert any("agent-client-protocol" in r for r in by_extra["acp"])
 
 
@@ -104,7 +105,6 @@ def test_install_recipes_parse() -> None:
     )
     recipes = [
         f"agent-session-control @ {wheel}",
-        f"sesskit @ {SESSKIT_WHEEL_URL}",
         f"agent-session-control[history] @ {wheel}",
         f"agent-session-control[history,acp] @ {wheel}",
     ]
@@ -205,7 +205,8 @@ def test_wheel_metadata_names_extras(built_artifacts: dict[str, Path]) -> None:
         meta = zf.read(meta_name).decode("utf-8")
     assert f"Version: {EXPECTED_VERSION}" in meta
     assert "Provides-Extra: history" in meta and "Provides-Extra: acp" in meta
-    assert "sesskit" in meta and "agent-client-protocol" in meta
+    assert "agent-client-protocol" in meta
+    assert "Requires-Dist: sesskit" not in meta
 
 
 def _venv_python_for(tmp: Path) -> str:

@@ -68,24 +68,17 @@ venv only, never through the global `PATH`. Always call pip as
 PY=/path/to/python3.12          # caller-selected 3.10–3.14 interpreter
 VENV=~/.local/asc-venv          # concrete default; caller may select another user-directory path
 "$PY" -m venv "$VENV"
-VERSION=0.1.4
+VERSION=0.1.5
 BASE=https://github.com/x0c/agent-session-control/releases/download/v${VERSION}
 WHEEL=${BASE}/agent_session_control-${VERSION}-py3-none-any.whl
-SESSKIT=https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl
 "$VENV/bin/python" -m pip install "agent-session-control @ ${WHEEL}"
-"$VENV/bin/python" -m pip install "sesskit @ ${SESSKIT}" "agent-session-control[history] @ ${WHEEL}"       # native-history observation
-"$VENV/bin/python" -m pip install "sesskit @ ${SESSKIT}" "agent-session-control[history,acp] @ ${WHEEL}"  # full setup with ACP adapter
+"$VENV/bin/python" -m pip install "agent-session-control[history] @ ${WHEEL}"       # zero-dep compatibility extra
+"$VENV/bin/python" -m pip install "agent-session-control[history,acp] @ ${WHEEL}"  # full setup with ACP adapter
 ```
 
-SessKit is not on PyPI, so pip needs its fixed wheel on the command
-line (`tool.uv.sources` is uv-only and is not wheel metadata). `uv`
-users pin the same immutable wheel; the only authority for that URL is
-the product `pyproject.toml`:
-
-```toml
-[tool.uv.sources]
-sesskit = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl" }
-```
+Native-history observation invokes the standalone `sesskit` CLI (`>=0.3.20`)
+on `PATH` (or `SESSKIT_BIN`); no Python `sesskit` wheel or `[tool.uv.sources]`
+entry is needed.
 
 Then bind `$ABS` straight to that venv's entry and verify the
 executable and its version directly — no `command -v` re-probe, no
@@ -94,7 +87,7 @@ global-`PATH` dependence:
 ```sh
 ABS="$VENV/bin/agent-session-control"
 test -x "$ABS"
-"$ABS" version --json   # data: {package, version, python}; expect 0.1.4 on the venv interpreter
+"$ABS" version --json   # data: {package, version, python}; expect 0.1.5 on the venv interpreter
 "$ABS" doctor --json    # read-only: interpreter, extras, runtimes, state root
 ```
 

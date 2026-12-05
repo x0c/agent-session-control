@@ -23,7 +23,7 @@ plans.
 | Module | Owns |
 |---|---|
 | `terminal.py` | Owned tmux hosting on root+namespace sockets, launch-instance identity, private per-session env rendezvous (never `-e` argv), verified paste/submit, readiness, runtime interrupt sequences, pane liveness, input locks. Stdlib only. |
-| `history.py` | Thin typed wrappers over the sole shared correlation implementation plus SessKit adaptation (public readers/outcomes/scans, lazy import). No native parser, no duplicated algorithm. |
+| `history.py` | Thin typed wrappers over the sole shared correlation implementation plus stdlib CLI adaptation over the standalone `sesskit` binary (`read-history --view activity`, `list`, `read-history`). Zero Python `sesskit` package dependency, no raw native parser, no duplicated correlation algorithm. |
 | `supervisor.py` | Generic per-run supervision (admit, deliver once, observe, settle) over injected `SupervisorHooks`; run/target file locks; crash recovery without replay; detached entry. Usable by `LocalController` and by the existing host. |
 | `controller.py` | Production `LocalController` implementing the `SessionController` port; durable session registry; exact native binding; plan/host/submit/wait/interrupt/close/detach; shared hook builder used in-process and detached. |
 
@@ -45,8 +45,8 @@ behind:
   that never retypes) and `control_store.py`/`control.py` (run/target locks,
   idempotency, audit).
 - `history.py`: thin wrappers over foundation `correlation` (sole
-  implementation of marker/wire/own/compact/correlate/result); lazy public
-  SessKit use per `runtime/sesskit_bridge.py`.
+  implementation of marker/wire/own/compact/correlate/result); stdlib
+  subprocess invocation of the standalone native `sesskit` CLI on `PATH`.
 - `controller.py`: `remote/sessions.py` (readiness gates, verified submit,
   post-inject liveness, interrupt sequences, resume/host flows,
   composer/draft guards) reduced to hook calls; composer-navigation restore,
@@ -195,14 +195,20 @@ re-enter it either.
 
 ## SessKit observation
 
-Used public surface only (verified against SessKit 0.3.2): `load_activity`,
-`open_activity_reader` (+ `poll()` → `events/reset/generation/cursor/
-outcome/state`), `derive_turns(snapshot, runtime=...)`, exact-id scans with
-`keep_ids`, and `load_session_conversation` for marker-evidence binding.
-Load states `available`/`empty` are usable; `unavailable`/`unsupported`
-raise `HistoryError` and the run stays unknown. A retained reader's
-`reset=True` with established attribution means replacement: the run
-becomes unknown (`history_reset`), never silently rebound. Turn `status`
+Uses only the standalone native `sesskit` CLI executable (`>=0.3.20` on `PATH`
+or `SESSKIT_BIN`; zero Python `sesskit` wheel dependency): `sesskit read-history
+--view activity` (`sesskit.activity/v1`) for ordered typed events, turn ranges,
+native-versus-inferred outcomes, structured errors, tool results, usage, and
+question interactions across all six controlled runtimes (`claude`, `codex`,
+`opencode`, `cursor`, `pi`, `antigravity`); `sesskit list --runtime <id>
+--include-missing-cwd --fields ...` for exact-id and cwd-bounded candidate
+discovery; and `sesskit read-history` for marker-evidence user prompts.
+Load states `available`/`empty` are usable; missing/unreadable/unsupported
+histories raise `HistoryError` and the run stays unknown. The stateful native
+reader checks file/WAL/companion metadata first so unchanged polls spawn zero
+subprocesses, emits generation `"1"` (`reset=True`) on cold materialization,
+and bumps generation with `reset=True` whenever primary file identity or the
+prior event prefix changes (`history_reset`), never silently rebinding. Turn `status`
 values settle `completed`/`failed`/`interrupted` (`rejected` maps to
 `failed`); `awaiting_input`, pending interactions and a `waiting` phase mean
 `waiting_input`, never terminal. Native evidence settles immediately;

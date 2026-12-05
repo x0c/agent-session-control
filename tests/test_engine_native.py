@@ -35,7 +35,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(_HERE)
 CALLER = os.path.join(_HERE, "fixtures", "engine", "detached_caller.py")
 
-sesskit = pytest.importorskip("sesskit", reason="SessKit is required for native observation")
+from agent_session_control.history import sesskit_available
+
+if not sesskit_available():
+    pytest.skip("native sesskit CLI is required for native observation", allow_module_level=True)
 needs_codex = pytest.mark.skipif(shutil.which("codex") is None, reason="codex CLI is not installed")
 
 PROMPT = "Reply with exactly the single word PONG and nothing else. Do not use any tools."

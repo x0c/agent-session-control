@@ -12,32 +12,26 @@ platform limits below). Core needs only the standard library.
 ```sh
 VERSION=0.1.5
 BASE=https://github.com/x0c/agent-session-control/releases/download/v${VERSION}
-SESSKIT=https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl
 WHEEL="agent-session-control @ ${BASE}/agent_session_control-${VERSION}-py3-none-any.whl"
 
 # Core only (launch plans, store, correlation, JSON CLI): no extras.
 pip install "${WHEEL}"
 
-# Observing controller: SessKit is not on PyPI, so pass its fixed wheel
-# explicitly alongside the extra. (tool.uv.sources is a uv-only setting
-# and is not wheel metadata, so pip needs the URL on the command line.)
-pip install "sesskit @ ${SESSKIT}" "${WHEEL}[history]"
+# Observing controller (`history` is kept as a zero-dependency compatibility
+# extra; install the standalone native `sesskit >= 0.3.20` binary on PATH).
+pip install "${WHEEL}[history]"
 
 # ACP adapter over the observing controller (default full setup):
-pip install "sesskit @ ${SESSKIT}" "${WHEEL}[history,acp]"
+pip install "${WHEEL}[history,acp]"
 ```
 
 Releases from 0.1.3 on are published on GitHub Releases; PyPI only carries
 the historical 0.1.1/0.1.2 uploads, so install the fixed wheel above rather
 than a bare name version.
 
-`uv` users keep the same fixed SessKit wheel (the only authority for
-that URL is this repository's `pyproject.toml`):
-
-```toml
-[tool.uv.sources]
-sesskit = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl" }
-```
+Native-history observation shells out to the standalone Rust `sesskit` CLI
+(`>=0.3.20` on `PATH` or `SESSKIT_BIN`); no Python `sesskit` package or
+`[tool.uv.sources]` entry is needed.
 
 The final dependency handoff is these versioned artifacts, never an
 editable/path dependency into this checkout.
@@ -422,7 +416,6 @@ VERSION=0.1.5
 BASE=https://github.com/x0c/agent-session-control/releases/download/v${VERSION}
 CASE="$(mktemp -d "${TMPDIR:-/tmp}/asc-consumer-XXXXXX")"
 python -m venv "${CASE}/consumer-venv" && "${CASE}/consumer-venv/bin/pip" install \
-  "sesskit @ https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl" \
   "agent-session-control[history,acp] @ ${BASE}/agent_session_control-${VERSION}-py3-none-any.whl"
 "${CASE}/consumer-venv/bin/python" - <<'EOF'
 import tempfile

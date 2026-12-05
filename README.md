@@ -25,19 +25,17 @@ Requires **Python 3.10–3.14 (3.12 recommended)**. Default tmux backend runs on
 ```bash
 VERSION=0.1.5
 BASE=https://github.com/x0c/agent-session-control/releases/download/v${VERSION}
-SESSKIT=https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl
 WHEEL="agent-session-control @ ${BASE}/agent_session_control-${VERSION}-py3-none-any.whl"
 
 # Core only: plans, store, correlation, JSON CLI (stdlib only).
 python -m pip install "${WHEEL}"
 
-# Observing controller (+ SessKit native-history observation).
-# SessKit is not on PyPI: pass its fixed wheel explicitly with the extra.
-# (tool.uv.sources is uv-only and is not wheel metadata.)
-python -m pip install "sesskit @ ${SESSKIT}" "${WHEEL}[history]"
+# Observing controller (`history` is kept as a zero-dependency compatibility
+# extra; native-history observation invokes standalone `sesskit >= 0.3.20` on PATH).
+python -m pip install "${WHEEL}[history]"
 
 # ACP adapter over the observing controller (default full setup).
-python -m pip install "sesskit @ ${SESSKIT}" "${WHEEL}[history,acp]"
+python -m pip install "${WHEEL}[history,acp]"
 
 python -c "import agent_session_control; print(agent_session_control.__version__)"
 ```
@@ -92,7 +90,7 @@ The same [wheel and source archive](https://github.com/x0c/agent-session-control
 
 Core imports need only the standard library. Optional extras:
 
-- `history`: SessKit `>=0.3.2` for native-history observation.
+- `history`: zero-dependency compatibility extra (native-history observation invokes the standalone `sesskit >= 0.3.20` CLI on `PATH`).
 - `acp`: official `agent-client-protocol >=0.12.1,<0.13` for the ACP adapter.
 
 ## Quick use
@@ -242,7 +240,7 @@ it adds no new lifecycle.
 
 | Tool | Role | Relation |
 |---|---|---|
-| [SessKit](https://github.com/x0c/sesskit) | Native-history observation (`history` extra, fixed wheel `v0.3.2`) | Consumed as an explicit pinned install; never vendored |
+| [SessKit](https://github.com/x0c/sesskit) | Native-history observation (standalone `sesskit >= 0.3.20` CLI) | Invoked via `PATH` or `SESSKIT_BIN`; zero Python package dependency |
 | [agent-client-protocol](https://github.com/agentclientprotocol/agent-client-protocol) | ACP wire protocol + Python SDK (`acp` extra, `>=0.12.1,<0.13`) | Consumed from PyPI; adapter serves one runtime per invocation |
 | `tmux` | Default terminal backend (macOS/Linux) | External dependency; installed per-OS in CI |
 

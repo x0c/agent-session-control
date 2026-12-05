@@ -24,19 +24,16 @@ OpenCode 1.19.5、Cursor agent 2026.09.23-86fc751、Pi 1.5.2。仅支持各运�
 ```bash
 VERSION=0.1.5
 BASE=https://github.com/x0c/agent-session-control/releases/download/v${VERSION}
-SESSKIT=https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl
 WHEEL="agent-session-control @ ${BASE}/agent_session_control-${VERSION}-py3-none-any.whl"
 
 # 仅核心：启动计划、存储、证据关联、JSON 命令行（仅标准库）。
 python -m pip install "${WHEEL}"
 
-# 可观测控制器（+ SessKit 原生历史观测）。
-# SessKit 尚未上架 PyPI：请把其固定 wheel 与 extra 写在同一条安装命令里。
-#（tool.uv.sources 只是 uv 设置，不是 wheel 元数据，pip 需要命令行上的 URL。）
-python -m pip install "sesskit @ ${SESSKIT}" "${WHEEL}[history]"
+# 可观测控制器（`history` 保留为空依赖兼容 extra；原生历史观测调用 PATH 上的独立 `sesskit >= 0.3.20` CLI）。
+python -m pip install "${WHEEL}[history]"
 
 # ACP 适配器（基于可观测控制器，默认完整安装）。
-python -m pip install "sesskit @ ${SESSKIT}" "${WHEEL}[history,acp]"
+python -m pip install "${WHEEL}[history,acp]"
 
 python -c "import agent_session_control; print(agent_session_control.__version__)"
 ```
@@ -81,7 +78,7 @@ GitHub 也提供相同的 [wheel 与源码归档](https://github.com/x0c/agent-s
 
 核心导入仅需标准库。可选 extra：
 
-- `history`：原生历史观测用 SessKit `>=0.3.2`。
+- `history`：零依赖兼容 extra（原生历史观测直接调用 `PATH` 上的独立 `sesskit >= 0.3.20` CLI 二进制）。
 - `acp`：ACP 适配器用官方 `agent-client-protocol >=0.12.1,<0.13`。
 
 ## 快速使用
@@ -226,7 +223,7 @@ npx skills add x0c/agent-session-control@v0.1.5 --skill agent-session-control
 
 | 工具 | 角色 | 关系 |
 |---|---|---|
-| [SessKit](https://github.com/x0c/sesskit) | 原生历史观测（`history` extra，固定 wheel `v0.3.2`） | 作为显式固定依赖安装；不内置源码（vendored） |
+| [SessKit](https://github.com/x0c/sesskit) | 原生历史观测（独立 `sesskit >= 0.3.20` CLI） | 通过 `PATH` 调用外部原生二进制；无 Python 包依赖 |
 | [agent-client-protocol](https://github.com/agentclientprotocol/agent-client-protocol) | ACP 线协议 + Python SDK（`acp` extra，`>=0.12.1,<0.13`） | 从 PyPI 安装；适配器每次调用服务一个运行时 |
 | `tmux` | 默认终端后端（macOS/Linux） | 外部依赖；CI 按 OS 安装 |
 

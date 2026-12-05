@@ -32,7 +32,6 @@ import zipfile
 from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SESSKIT_WHEEL_URL = "https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl"
 EXPECTED_VERSION = "0.1.5"
 
 
@@ -100,8 +99,10 @@ def main(argv: list[str] | None = None) -> None:
         "extras-present",
         python,
         "-c",
-        "import sesskit, acp, jsonschema;"
-        "print('history extra: sesskit ok;', 'acp extra: acp ok;', 'schema validation: jsonschema ok')",
+        "import importlib.util, acp, jsonschema; "
+        "from agent_session_control.history import sesskit_available; "
+        "assert importlib.util.find_spec('sesskit') is None, 'legacy Python sesskit must not be installed'; "
+        "print('history native:', sesskit_available(), '; acp ok; jsonschema ok')",
     )
     dist = os.path.join(ROOT, "dist")
     shutil.rmtree(dist, ignore_errors=True)
@@ -117,17 +118,16 @@ def main(argv: list[str] | None = None) -> None:
     _check_sdist(sdist)
     if EXPECTED_VERSION not in wheels[0] or EXPECTED_VERSION not in sdists[0]:
         raise SystemExit(f"artifact names must carry version {EXPECTED_VERSION}: {wheels + sdists}")
-    # Clean-install matrix: core, history, acp, combined. SessKit is not on
-    # PyPI, so history-bearing installs pass its fixed wheel explicitly --
-    # the same command shape the README documents. Local `@` references use
-    # file:// URIs (PEP 508); bare absolute paths fail under plain pip.
+    # Clean-install matrix: core, history (zero-dep compatibility extra), acp,
+    # combined. Local `@` references use file:// URIs (PEP 508); bare absolute
+    # paths fail under plain pip.
     wheel_uri = _wheel_file_uri(wheel)
     _clean_install(wheel, [], "core")
-    _clean_install(wheel, [SESSKIT_WHEEL_URL, f"agent-session-control[history] @ {wheel_uri}"], "history")
+    _clean_install(wheel, [f"agent-session-control[history] @ {wheel_uri}"], "history")
     _clean_install(wheel, [f"agent-session-control[acp] @ {wheel_uri}"], "acp")
     _clean_install(
         wheel,
-        [SESSKIT_WHEEL_URL, f"agent-session-control[history,acp] @ {wheel_uri}"],
+        [f"agent-session-control[history,acp] @ {wheel_uri}"],
         "combined",
     )
     # Plain-pip path (no uv): the file:// URI must install without uv's
@@ -210,8 +210,10 @@ def _check_wheel_metadata(wheel: str) -> None:
         requires = next((line for line in meta.splitlines() if line.startswith("Requires-Python:")), "")
         if ">=3.10" not in requires or "<3.15" not in requires:
             raise SystemExit(f"check failed at wheel-metadata: bad Requires-Python {requires!r}")
-        if "sesskit" not in meta or "agent-client-protocol" not in meta:
-            raise SystemExit("check failed at wheel-metadata: extras must name sesskit/agent-client-protocol")
+        if "Provides-Extra: history" not in meta or "agent-client-protocol" not in meta:
+            raise SystemExit("check failed at wheel-metadata: extras must name history and agent-client-protocol")
+        if "Requires-Dist: sesskit" in meta:
+            raise SystemExit("check failed at wheel-metadata: must not depend on legacy Python sesskit")
         # Whole maintained skill directory ships (F owns content; D owns the
         # packaging mapping). Every source file must be present byte-identical.
         # Contract: SKILL.md + references/mcp.md required; assessment fixture
@@ -276,7 +278,9 @@ def _clean_install(wheel: str, install_args: list[str], label: str) -> None:
                 f"clean-history-import[{label}]",
                 venv_python,
                 "-c",
-                "import sesskit; print('history extra ok', sesskit.__version__)",
+                "import importlib.util; from agent_session_control.history import sesskit_available; "
+                "assert importlib.util.find_spec('sesskit') is None; "
+                "print('history native ok', sesskit_available())",
                 cwd=tmp,
                 env=clean_env,
             )

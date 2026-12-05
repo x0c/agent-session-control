@@ -32,7 +32,7 @@ Documentation = "https://github.com/x0c/agent-session-control/blob/main/docs/INT
 Changelog = "https://github.com/x0c/agent-session-control/blob/main/scripts/release-notes/0.1.5.md"
 
 [project.optional-dependencies]
-history = ["sesskit>=0.3.2"]
+history = []
 acp = ["agent-client-protocol>=0.12.1,<0.13"]
 
 [project.scripts]
@@ -48,9 +48,6 @@ dev = [
   "jsonschema>=4",
   "types-jsonschema>=4",
 ]
-
-[tool.uv.sources]
-sesskit = { url = "https://github.com/x0c/sesskit/releases/download/v0.3.2/sesskit-0.3.2-py3-none-any.whl" }
 
 [tool.hatch.build.targets.wheel.force-include]
 "skills/agent-session-control" = "agent_session_control/skills/agent-session-control"

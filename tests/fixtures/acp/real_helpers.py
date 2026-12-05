@@ -135,8 +135,8 @@ class UnstoppableTerminal(ScriptedTerminal):
 
 
 def _native(*, seq: int, type: str, **fields: Any) -> Any:
-    """One genuine native SessKit event (frozen dataclass, like real histories)."""
-    from sesskit.models import ActivityEvent, Evidence  # pyrefly: ignore[missing-import]
+    """One genuine native activity event (frozen dataclass, like real histories)."""
+    from agent_session_control.history import ActivityEvent, Evidence
 
     evidence = fields.pop("evidence", None) or Evidence(origin="native")
     return ActivityEvent(seq=seq, type=type, evidence=evidence, **fields)
@@ -144,14 +144,14 @@ def _native(*, seq: int, type: str, **fields: Any) -> Any:
 
 def _ok_result() -> Any:
     """Genuine native ok outcome (dataclass, losslessly projected to a dict)."""
-    from sesskit.models import Evidence, ToolResultOutcome  # pyrefly: ignore[missing-import]
+    from agent_session_control.history import Evidence, ToolResultOutcome
 
     return ToolResultOutcome(status="ok", evidence=Evidence(origin="native"))
 
 
 def _native_error(*, kind: str, message: str) -> Any:
     """Genuine native error record (dataclass, never invented by the adapter)."""
-    from sesskit.models import AgentError, Evidence  # pyrefly: ignore[missing-import]
+    from agent_session_control.history import AgentError, Evidence
 
     return AgentError(kind=kind, message=message, evidence=Evidence(origin="native"))
 

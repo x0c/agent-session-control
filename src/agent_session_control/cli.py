@@ -591,12 +591,14 @@ def cmd_doctor(args: Any, _factory: Any = None) -> dict:
         "runtimes": [],
         "root": None,
     }
-    for extra, module in (("acp", "acp"), ("history", "sesskit")):
-        try:
-            __import__(module)
-            checks["extras"][extra] = "installed"
-        except ImportError:
-            checks["extras"][extra] = "missing"
+    try:
+        __import__("acp")
+        checks["extras"]["acp"] = "installed"
+    except ImportError:
+        checks["extras"]["acp"] = "missing"
+    from agent_session_control.history import sesskit_available
+
+    checks["extras"]["history"] = "installed" if sesskit_available() else "missing"
     try:
         from agent_session_control import controller as _controller_mod  # noqa: F401
 

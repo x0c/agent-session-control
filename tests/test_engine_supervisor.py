@@ -185,8 +185,10 @@ def test_cold_reader_materialization_settles_completed(tmp_path):
     evidence used to die with history_reset 60ms after input; through the
     real reader it must correlate the marker and settle completed.
     """
-    pytest.importorskip("sesskit", reason="SessKit is required for real reader observation")
-    from agent_session_control.history import HistoryObserver
+    from agent_session_control.history import HistoryObserver, sesskit_available
+
+    if not sesskit_available():
+        pytest.skip("native sesskit CLI is required for real reader observation")
 
     store = fakes.MemoryStore(str(tmp_path))
     spec = {

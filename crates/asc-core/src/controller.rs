@@ -27,10 +27,11 @@ use crate::runtime::{
 };
 use crate::store::{default_home, is_settled, RunStore, DEFAULT_NAMESPACE};
 use crate::supervisor::observation_changes;
-use crate::terminal::{ServerBinding, TmuxBackend};
+use crate::terminal::{PaneInputLockGuard, ServerBinding, TmuxBackend};
 
 const SESSIONS_DB_DEFAULT: &str = "sessions.sqlite3";
 const LIST_PAGE_SIZE: usize = 50;
+const DEFAULT_QUEUE_TIMEOUT_SECS: f64 = 300.0;
 
 const SESSIONS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions(
@@ -295,7 +296,7 @@ impl SessionRegistry {
 }
 
 /// Core controller port shared by the CLI, best-effort engine, and ACP adapter.
-pub trait SessionController {
+pub trait SessionController: Send + Sync {
     fn capabilities(&self, runtime: &str) -> Result<Value, ControlError>;
     fn create(
         &self,
@@ -494,6 +495,114 @@ impl LocalController {
         Ok(None)
     }
 
+    fn session_admission_lock(&self, session_id: &str) -> Result<PaneInputLockGuard, ControlError> {
+        let safe: String = session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(128)
+            .collect();
+        let path = self.root.join("locks").join(format!("session-{safe}.lock"));
+        PaneInputLockGuard::acquire(&path)
+    }
+
+    fn dispatch_run_record(
+        &self,
+        store: &RunStore,
+        row: &SessionRow,
+        run_id: &str,
+        text: &str,
+        actor: &str,
+    ) -> Result<(), ControlError> {
+        let Some(ref pane) = row.pane else {
+            return Ok(());
+        };
+        let backend = self.backend();
+        if !backend.live_owned(pane) {
+            return Ok(());
+        }
+        let wired = wire_prompt(run_id, "initial", text, &self.marker_namespace);
+        match backend.submit_text_verified(pane, &wired, &row.runtime, true) {
+            Ok(()) => {
+                let mut changes = Map::new();
+                changes.insert("delivery".into(), Value::String("submitted".into()));
+                changes.insert("execution".into(), Value::String("running".into()));
+                let _ = store.update(run_id, &changes, Some(actor), None, false, None);
+                Ok(())
+            }
+            Err(err) if err.code == crate::errors::CODE_UNCERTAIN_DELIVERY => {
+                let mut changes = Map::new();
+                changes.insert("delivery".into(), Value::String("uncertain".into()));
+                changes.insert("execution".into(), Value::String("unknown".into()));
+                changes.insert(
+                    "error".into(),
+                    json!({"code": err.code, "message": err.message}),
+                );
+                let _ = store.update(run_id, &changes, Some(actor), None, false, None);
+                Err(err)
+            }
+            Err(err) => {
+                let mut changes = Map::new();
+                changes.insert("delivery".into(), Value::String("rejected".into()));
+                changes.insert("execution".into(), Value::String("failed".into()));
+                changes.insert(
+                    "error".into(),
+                    json!({"code": err.code, "message": err.message}),
+                );
+                let _ = store.update(run_id, &changes, Some(actor), None, false, None);
+                Err(err)
+            }
+        }
+    }
+
+    /// Dispatch the oldest non-expired queued run for `session_id` if no active
+    /// running turn currently holds the session.
+    pub fn dispatch_next_queued_run(
+        &self,
+        session_id: &str,
+        actor: &str,
+    ) -> Result<Option<String>, ControlError> {
+        let _lock = self.session_admission_lock(session_id)?;
+        let _ = self.expire_queued_runs(now_unix_f64());
+        let store = self.run_store()?;
+        let unsettled: Vec<Value> = store
+            .unsettled()?
+            .into_iter()
+            .filter(|r| r.get("session_ref").and_then(Value::as_str) == Some(session_id))
+            .collect();
+        let has_active = unsettled
+            .iter()
+            .any(|r| !matches!(r.get("execution").and_then(Value::as_str), Some("queued")));
+        if has_active {
+            return Ok(None);
+        }
+        let Some(next_queued) = unsettled.into_iter().find(|r| {
+            r.get("delivery").and_then(Value::as_str) == Some("accepted")
+                && r.get("execution").and_then(Value::as_str) == Some("queued")
+        }) else {
+            return Ok(None);
+        };
+        let Some(run_id) = next_queued.get("run_id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let row = self.sessions().get(session_id)?;
+        let raw_blocks = next_queued
+            .get("spec")
+            .and_then(|s| s.get("blocks"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let blocks = normalize_prompt(&raw_blocks)?;
+        let text = prompt_text(&blocks);
+        let _ = self.dispatch_run_record(&store, &row, run_id, &text, actor);
+        Ok(Some(run_id.to_string()))
+    }
+
     fn poll_and_settle(&self, run_id: &str) -> Result<Value, ControlError> {
         let _ = self.expire_queued_runs(now_unix_f64());
         let store = self.run_store()?;
@@ -502,7 +611,20 @@ impl LocalController {
             return Ok(record);
         }
         if let Some(session_id) = record.get("session_ref").and_then(Value::as_str) {
-            if let Ok(row) = self.sessions().get(session_id) {
+            if record.get("execution").and_then(Value::as_str) == Some("queued") {
+                let actor = record
+                    .get("actor")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local-user");
+                let _ = self.dispatch_next_queued_run(session_id, actor);
+                return store.get(run_id, false);
+            }
+            if let Ok(mut row) = self.sessions().get(session_id) {
+                if row.native_id.is_none() || row.history_path.is_none() {
+                    if let Ok(Some(bound)) = self.bind_native_session(session_id, &row.actor) {
+                        row = bound;
+                    }
+                }
                 if let (Some(native_id), Some(hist_path)) =
                     (row.native_id.as_deref(), row.history_path.as_deref())
                 {
@@ -518,7 +640,12 @@ impl LocalController {
                             self.history().correlate_observation(&obs, run_id, baseline);
                         let changes = observation_changes(&correlated, false);
                         if !changes.is_empty() {
-                            return store.update(run_id, &changes, None, None, false, None);
+                            let updated =
+                                store.update(run_id, &changes, None, None, false, None)?;
+                            if is_settled(updated.get("execution").and_then(Value::as_str)) {
+                                let _ = self.dispatch_next_queued_run(session_id, &row.actor);
+                            }
+                            return Ok(updated);
                         }
                     }
                 }
@@ -652,7 +779,9 @@ impl SessionController for LocalController {
         let blocks = normalize_prompt(prompt)?;
         let text = prompt_text(&blocks);
         let row = self.sessions().get(session_id)?;
-        let _ = self.expire_queued_runs(now_unix_f64());
+        let _admission_lock = self.session_admission_lock(session_id)?;
+        let now = now_unix_f64();
+        let _ = self.expire_queued_runs(now);
         let store = self.run_store()?;
 
         let active_for_target: Vec<Value> = store
@@ -682,6 +811,12 @@ impl SessionController for LocalController {
         initial.insert("runtime".into(), Value::String(row.runtime.clone()));
         initial.insert("delivery".into(), Value::String("accepted".into()));
         initial.insert("execution".into(), Value::String("queued".into()));
+        if !active_for_target.is_empty() {
+            initial.insert(
+                "queue_timeout_at".into(),
+                json!(now + DEFAULT_QUEUE_TIMEOUT_SECS),
+            );
+        }
         if let Some(ref pane) = row.pane {
             initial.insert("host".into(), Value::String(pane.clone()));
         }
@@ -694,32 +829,7 @@ impl SessionController for LocalController {
             .to_string();
 
         if created && active_for_target.is_empty() {
-            if let Some(ref pane) = row.pane {
-                let backend = self.backend();
-                if backend.live_owned(pane) {
-                    let wired = wire_prompt(&run_id, "initial", &text, &self.marker_namespace);
-                    match backend.submit_text_verified(pane, &wired, &row.runtime, true) {
-                        Ok(()) => {
-                            let mut changes = Map::new();
-                            changes.insert("delivery".into(), Value::String("submitted".into()));
-                            changes.insert("execution".into(), Value::String("running".into()));
-                            let _ = store.update(&run_id, &changes, Some(actor), None, false, None);
-                        }
-                        Err(err) if err.code == crate::errors::CODE_UNCERTAIN_DELIVERY => {
-                            let mut changes = Map::new();
-                            changes.insert("delivery".into(), Value::String("uncertain".into()));
-                            changes.insert("execution".into(), Value::String("unknown".into()));
-                            changes.insert(
-                                "error".into(),
-                                json!({"code": err.code, "message": err.message}),
-                            );
-                            let _ = store.update(&run_id, &changes, Some(actor), None, false, None);
-                            return Err(err);
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
+            self.dispatch_run_record(&store, &row, &run_id, &text, actor)?;
         }
         Ok(run_id)
     }

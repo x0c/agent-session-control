@@ -200,18 +200,38 @@ impl PaneRegistry {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
-        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        let tmp = path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
         let bytes = serde_json::to_vec(record)
             .map_err(|e| ControlError::unavailable(format!("Cannot encode pane record: {e}")))?;
-        fs::write(&tmp, bytes)
-            .map_err(|e| ControlError::unavailable(format!("Cannot write pane record: {e}")))?;
-        fs::rename(&tmp, &path)
-            .map_err(|e| ControlError::unavailable(format!("Cannot commit pane record: {e}")))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| {
+                    ControlError::unavailable(format!("Cannot create pane record temp file: {e}"))
+                })?;
+            file.write_all(&bytes).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                ControlError::unavailable(format!("Cannot write pane record: {e}"))
+            })?;
         }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp, bytes)
+                .map_err(|e| ControlError::unavailable(format!("Cannot write pane record: {e}")))?;
+        }
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            ControlError::unavailable(format!("Cannot commit pane record: {e}"))
+        })?;
         Ok(())
     }
 
@@ -359,11 +379,23 @@ impl TmuxBackend {
         Ok(())
     }
 
+    fn call_timeout(&self) -> Duration {
+        let secs = self
+            .binding
+            .as_ref()
+            .map(|b| b.call_timeout_secs)
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(DEFAULT_CALL_TIMEOUT_SECS);
+        Duration::from_secs_f64(secs)
+    }
+
     fn run_tmux(
         &self,
         args: &[&str],
         stdin_bytes: Option<&[u8]>,
     ) -> Result<(bool, String, String), ControlError> {
+        use std::io::Read;
+
         let mut cmd = Command::new("tmux");
         cmd.arg("-L").arg(&self.socket).args(args);
         if stdin_bytes.is_some() {
@@ -381,13 +413,56 @@ impl TmuxBackend {
                 let _ = stdin.write_all(input);
             }
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| ControlError::unavailable(format!("Failed waiting on tmux: {e}")))?;
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let timeout = self.call_timeout();
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(ControlError::unavailable(format!(
+                            "tmux command timed out after {:.2}s",
+                            timeout.as_secs_f64()
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ControlError::unavailable(format!(
+                        "Failed waiting on tmux: {e}"
+                    )));
+                }
+            }
+        };
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         Ok((
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            String::from_utf8_lossy(&out.stderr).to_string(),
+            status.success(),
+            String::from_utf8_lossy(&stdout_bytes).to_string(),
+            String::from_utf8_lossy(&stderr_bytes).to_string(),
         ))
     }
 
@@ -629,8 +704,7 @@ impl TmuxBackend {
         Ok(ok)
     }
 
-    pub fn paste_text(&self, pane: &str, text: &str) -> Result<(), ControlError> {
-        let _guard = self.acquire_pane_lock(pane)?;
+    fn paste_text_unlocked(&self, pane: &str, text: &str) -> Result<(), ControlError> {
         if let Some(cause) = blocked_input_cause(self.capture(pane).as_deref()) {
             return Err(ControlError::conflict(format!(
                 "Refusing to inject text while pane shows {cause}."
@@ -661,8 +735,7 @@ impl TmuxBackend {
         Ok(())
     }
 
-    pub fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<(), ControlError> {
-        let _guard = self.acquire_pane_lock(pane)?;
+    fn send_keys_unlocked(&self, pane: &str, keys: &[&str]) -> Result<(), ControlError> {
         let mut args = vec!["send-keys", "-t", pane];
         args.extend_from_slice(keys);
         let (ok, _, err) = self.run_tmux(&args, None)?;
@@ -675,19 +748,33 @@ impl TmuxBackend {
         Ok(())
     }
 
+    pub fn paste_text(&self, pane: &str, text: &str) -> Result<(), ControlError> {
+        let _guard = self.acquire_pane_lock(pane)?;
+        self.paste_text_unlocked(pane, text)
+    }
+
+    pub fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<(), ControlError> {
+        let _guard = self.acquire_pane_lock(pane)?;
+        self.send_keys_unlocked(pane, keys)
+    }
+
     pub fn submit_text(&self, pane: &str, text: &str, submit: bool) -> Result<(), ControlError> {
-        self.paste_text(pane, text)?;
+        let _guard = self.acquire_pane_lock(pane)?;
+        self.paste_text_unlocked(pane, text)?;
         if submit {
             thread::sleep(Duration::from_millis(60));
-            self.send_keys(pane, &["Enter"])?;
+            self.send_keys_unlocked(pane, &["Enter"])?;
         }
         Ok(())
     }
 
     /// Submit text with runtime-specific composer-region verification.
     ///
-    /// Never blindly re-pastes after uncertain delivery; retries `Enter` at most
-    /// once when the composer box still visibly holds the pasted snippet.
+    /// Holds the per-pane input lock across the entire paste + Enter + verify
+    /// sequence so concurrent callers cannot interleave prompts. Never blindly
+    /// re-pastes after uncertain delivery; retries `Enter` at most once when
+    /// the composer box still visibly holds the pasted snippet, and surfaces
+    /// `uncertain_delivery` if the snippet remains stuck after the retry.
     pub fn submit_text_verified(
         &self,
         pane: &str,
@@ -695,7 +782,8 @@ impl TmuxBackend {
         runtime_id: &str,
         submit: bool,
     ) -> Result<(), ControlError> {
-        self.paste_text(pane, text)?;
+        let _guard = self.acquire_pane_lock(pane)?;
+        self.paste_text_unlocked(pane, text)?;
         if !submit {
             return Ok(());
         }
@@ -708,7 +796,7 @@ impl TmuxBackend {
             .take(24)
             .collect();
         thread::sleep(Duration::from_millis(80));
-        self.send_keys(pane, &["Enter"])?;
+        self.send_keys_unlocked(pane, &["Enter"])?;
         if needle.is_empty() {
             return Ok(());
         }
@@ -716,8 +804,17 @@ impl TmuxBackend {
         if let Some(screen) = self.capture(pane) {
             if let Ok(Some(box_text)) = composer_region(runtime_id, &screen) {
                 if box_text.contains(&needle) {
-                    self.send_keys(pane, &["Enter"])?;
+                    self.send_keys_unlocked(pane, &["Enter"])?;
                     thread::sleep(Duration::from_millis(120));
+                    if let Some(after_retry) = self.capture(pane) {
+                        if let Ok(Some(box_after)) = composer_region(runtime_id, &after_retry) {
+                            if box_after.contains(&needle) {
+                                return Err(ControlError::uncertain_delivery(
+                                    "Submitted text remained in the runtime composer after Enter retry.",
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }

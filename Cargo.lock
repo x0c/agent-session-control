@@ -538,7 +538,7 @@ dependencies = [
 [[package]]
 name = "sesskit-core"
 version = "0.3.20"
-source = "git+https://github.com/x0c/sesskit?rev=a7a2faf80a8fdf2ed39f09ea83e1493fad925f77#a7a2faf80a8fdf2ed39f09ea83e1493fad925f77"
+source = "git+https://github.com/x0c/sesskit?rev=97a4bd7818d62356bbd1b2f0c7d60ba55f61093b#97a4bd7818d62356bbd1b2f0c7d60ba55f61093b"
 dependencies = [
  "rayon",
  "rusqlite",
@@ -551,7 +551,7 @@ dependencies = [
 [[package]]
 name = "sesskit-stats"
 version = "0.1.0"
-source = "git+https://github.com/x0c/sesskit?rev=a7a2faf80a8fdf2ed39f09ea83e1493fad925f77#a7a2faf80a8fdf2ed39f09ea83e1493fad925f77"
+source = "git+https://github.com/x0c/sesskit?rev=97a4bd7818d62356bbd1b2f0c7d60ba55f61093b#97a4bd7818d62356bbd1b2f0c7d60ba55f61093b"
 dependencies = [
  "memchr",
  "rayon",

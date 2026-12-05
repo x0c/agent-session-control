@@ -62,7 +62,10 @@ def test_version_parity() -> None:
     assert py_env["error"] is None and rs_env["error"] is None
     assert _norm_env(py_env)["meta"] == _norm_env(rs_env)["meta"]
     assert py_env["data"]["package"] == rs_env["data"]["package"]
-    assert rs_env["data"]["version"] == "0.2.0"
+    assert rs_env["data"]["version"] == "0.2.1"
+
+
+RUST_ONLY_COMMANDS = {"run list", "run status", "run result"}
 
 
 def test_describe_full_catalog_parity() -> None:
@@ -73,7 +76,11 @@ def test_describe_full_catalog_parity() -> None:
 
     py_env = json.loads(py.stdout)
     rs_env = json.loads(rs.stdout)
-    assert _norm_env(py_env) == _norm_env(rs_env)
+    rs_norm = _norm_env(rs_env)
+    rs_cmds = {c["command"] for c in rs_norm["data"]["commands"]}
+    assert RUST_ONLY_COMMANDS.issubset(rs_cmds)
+    rs_norm["data"]["commands"] = [c for c in rs_norm["data"]["commands"] if c["command"] not in RUST_ONLY_COMMANDS]
+    assert _norm_env(py_env) == rs_norm
 
 
 @pytest.mark.parametrize("command", ["version", "describe", "doctor", "plan create", "run submit", "acp"])
@@ -90,7 +97,9 @@ def test_describe_unknown_command_error_parity() -> None:
     rs = _run_rs("describe", "--command", "nonexistent", "--json")
     assert py.returncode == 2
     assert rs.returncode == 2
-    assert _norm_env(json.loads(py.stdout)) == _norm_env(json.loads(rs.stdout))
+    rs_norm = _norm_env(json.loads(rs.stdout))
+    rs_norm["error"]["hint"] = rs_norm["error"]["hint"].replace(", run list, run status, run result, acp.", ", acp.")
+    assert _norm_env(json.loads(py.stdout)) == rs_norm
 
 
 def test_doctor_runtimes_and_root_parity(tmp_path: Path) -> None:
@@ -106,7 +115,7 @@ def test_doctor_runtimes_and_root_parity(tmp_path: Path) -> None:
     assert py_env["ok"] is True and rs_env["ok"] is True
     assert _norm_env(py_env)["meta"] == _norm_env(rs_env)["meta"]
     assert py_env["data"]["package"]["name"] == rs_env["data"]["package"]["name"]
-    assert rs_env["data"]["package"]["version"] == "0.2.0"
+    assert rs_env["data"]["package"]["version"] == "0.2.1"
     assert py_env["data"]["runtimes"] == rs_env["data"]["runtimes"]
     assert py_env["data"]["root"] == rs_env["data"]["root"]
     assert rs_env["data"]["extras"]["history"] == "installed"

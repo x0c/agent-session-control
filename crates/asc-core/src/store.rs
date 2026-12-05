@@ -19,8 +19,18 @@ use crate::errors::{ControlError, EXIT_CONFLICT};
 
 pub const DEFAULT_SUPERVISOR: &str = "agent-session-control-supervisor";
 pub const DEFAULT_NAMESPACE: &str = "default";
+pub const RUNS_DB_DEFAULT: &str = "runs.sqlite3";
 pub const SCHEMA_VERSION: i64 = 1;
 pub const MAX_ACTIVE_RUNS: usize = 8;
+
+/// Deterministic filename for the SQLite runs store within a control root.
+pub fn runs_filename(namespace: &str) -> String {
+    if namespace.is_empty() || namespace == DEFAULT_NAMESPACE {
+        RUNS_DB_DEFAULT.to_string()
+    } else {
+        format!("runs.{namespace}.sqlite3")
+    }
+}
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS runs(
@@ -165,11 +175,7 @@ impl RunStore {
             return Err(ControlError::usage(format!("Unsafe namespace: {ns:?}")));
         }
         let root = root.unwrap_or_else(default_home);
-        let filename = if ns == DEFAULT_NAMESPACE {
-            "runs.sqlite3".to_string()
-        } else {
-            format!("runs.{ns}.sqlite3")
-        };
+        let filename = runs_filename(ns);
         let path = root.join(filename);
         Ok(Self {
             root,

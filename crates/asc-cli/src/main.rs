@@ -807,7 +807,7 @@ fn cmd_session_list(
         "returned": returned,
         "next_cursor": page.get("next_cursor").cloned().unwrap_or(Value::Null),
     });
-    if returned == 0 && !ctrl.sessions().exists() && ctrl.run_store().is_ok_and(|s| s.exists()) {
+    if returned == 0 && ctrl.storage_paths().inspect().legacy_runs_only {
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
                 "note".into(),

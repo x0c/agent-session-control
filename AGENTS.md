@@ -26,6 +26,8 @@ Read documents whose described content is relevant before decisions or changes.
 - Unknown delivery is not retry permission. No universal exactly-once claim spans storage and terminal input. Cancellation request, confirmed interruption, process stop, detach and history deletion are distinct; this package does not delete native histories.
 - Every persisted user-content change and operation transition records actor/action/target/timestamp audit in the same transaction. Same-user namespaces prevent mistakes, not hostile-tenant isolation.
 - Stable ACP v1 is the production protocol. The latest released schema baseline is pinned in docs/ACP.md; v2 draft features do not silently enter the v1 contract. Optional capabilities must reflect the actual selected backend/runtime. Do not claim compatibility from schema validation alone.
+- **Single evolution source of truth (Rust workspace):** `crates/asc-core`, `crates/asc-cli`, and `crates/asc-acp` are the sole actively developed implementation. Legacy Python sources (`src/agent_session_control/` and `pyproject.toml`, v0.1.5) are **frozen read-only archive** kept only for published `v0.1.5` wheel compatibility and differential parity; do not add new features or protocol extensions to `src/`.
+- **Storage boundary:** Downstream consumers must use `asc_core::storage::{StoragePaths, ReadOnlyControlStore}` (or `LocalController::storage_paths()` / `read_only_store()`) instead of hardcoding `sessions.sqlite3` or `runs.sqlite3` paths.
 - Work on the existing main checkout; no branches or worktrees for routine
   changes. UI work is excluded from this library.
 

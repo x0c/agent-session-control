@@ -12,6 +12,7 @@ pub mod errors;
 pub mod history;
 pub mod models;
 pub mod runtime;
+pub mod storage;
 pub mod store;
 pub mod supervisor;
 pub mod terminal;
@@ -46,10 +47,11 @@ pub use runtime::{
     CreatePlanOptions, LaunchPlan, McpChannel, McpDescriptor, McpServer, ResumePlanOptions,
     ResumeSessionMapping, RuntimeDescriptor, RuntimeProfile, RuntimeRegistry, BUILTIN_RUNTIME_IDS,
 };
+pub use storage::{ReadOnlyControlStore, StoragePaths, StorageStatus};
 pub use store::{
-    canonical_json, default_home, digest, run_version, RunStore,
+    canonical_json, default_home, digest, run_version, runs_filename, RunStore,
     DEFAULT_NAMESPACE as STORE_DEFAULT_NAMESPACE, DEFAULT_SUPERVISOR, MAX_ACTIVE_RUNS,
-    SCHEMA_VERSION,
+    RUNS_DB_DEFAULT, SCHEMA_VERSION,
 };
 pub use supervisor::observation_changes;
 pub use terminal::{

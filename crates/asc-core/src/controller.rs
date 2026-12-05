@@ -356,6 +356,14 @@ impl LocalController {
         }
     }
 
+    pub fn storage_paths(&self) -> crate::storage::StoragePaths {
+        crate::storage::StoragePaths::resolve(Some(self.root.clone()), Some(&self.namespace))
+    }
+
+    pub fn read_only_store(&self) -> crate::storage::ReadOnlyControlStore {
+        crate::storage::ReadOnlyControlStore::from_paths(self.storage_paths())
+    }
+
     pub fn sessions(&self) -> SessionRegistry {
         SessionRegistry::new(self.root.clone(), &self.namespace)
     }

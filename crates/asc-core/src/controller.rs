@@ -698,14 +698,25 @@ impl SessionController for LocalController {
                 let backend = self.backend();
                 if backend.live_owned(pane) {
                     let wired = wire_prompt(&run_id, "initial", &text, &self.marker_namespace);
-                    if backend
-                        .submit_text_verified(pane, &wired, &row.runtime, true)
-                        .is_ok()
-                    {
-                        let mut changes = Map::new();
-                        changes.insert("delivery".into(), Value::String("submitted".into()));
-                        changes.insert("execution".into(), Value::String("running".into()));
-                        let _ = store.update(&run_id, &changes, Some(actor), None, false, None);
+                    match backend.submit_text_verified(pane, &wired, &row.runtime, true) {
+                        Ok(()) => {
+                            let mut changes = Map::new();
+                            changes.insert("delivery".into(), Value::String("submitted".into()));
+                            changes.insert("execution".into(), Value::String("running".into()));
+                            let _ = store.update(&run_id, &changes, Some(actor), None, false, None);
+                        }
+                        Err(err) if err.code == crate::errors::CODE_UNCERTAIN_DELIVERY => {
+                            let mut changes = Map::new();
+                            changes.insert("delivery".into(), Value::String("uncertain".into()));
+                            changes.insert("execution".into(), Value::String("unknown".into()));
+                            changes.insert(
+                                "error".into(),
+                                json!({"code": err.code, "message": err.message}),
+                            );
+                            let _ = store.update(&run_id, &changes, Some(actor), None, false, None);
+                            return Err(err);
+                        }
+                        Err(_) => {}
                     }
                 }
             }

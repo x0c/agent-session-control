@@ -41,6 +41,14 @@ def _run_rs(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _norm_env(env: dict) -> dict:
+    """Normalize version metadata where frozen legacy Python (0.1.5) differs from Rust (0.2.0+)."""
+    out = json.loads(json.dumps(env))
+    if isinstance(out.get("meta"), dict) and "version" in out["meta"]:
+        out["meta"]["version"] = "<version>"
+    return out
+
+
 def test_version_parity() -> None:
     py = _run_py("version", "--json")
     rs = _run_rs("version", "--json")
@@ -52,9 +60,9 @@ def test_version_parity() -> None:
 
     assert py_env["ok"] is True and rs_env["ok"] is True
     assert py_env["error"] is None and rs_env["error"] is None
-    assert py_env["meta"] == rs_env["meta"]
+    assert _norm_env(py_env)["meta"] == _norm_env(rs_env)["meta"]
     assert py_env["data"]["package"] == rs_env["data"]["package"]
-    assert py_env["data"]["version"] == rs_env["data"]["version"]
+    assert rs_env["data"]["version"] == "0.2.0"
 
 
 def test_describe_full_catalog_parity() -> None:
@@ -65,7 +73,7 @@ def test_describe_full_catalog_parity() -> None:
 
     py_env = json.loads(py.stdout)
     rs_env = json.loads(rs.stdout)
-    assert py_env == rs_env
+    assert _norm_env(py_env) == _norm_env(rs_env)
 
 
 @pytest.mark.parametrize("command", ["version", "describe", "doctor", "plan create", "run submit", "acp"])
@@ -74,7 +82,7 @@ def test_describe_single_command_parity(command: str) -> None:
     rs = _run_rs("describe", "--command", command, "--json")
     assert py.returncode == 0
     assert rs.returncode == 0
-    assert json.loads(py.stdout) == json.loads(rs.stdout)
+    assert _norm_env(json.loads(py.stdout)) == _norm_env(json.loads(rs.stdout))
 
 
 def test_describe_unknown_command_error_parity() -> None:
@@ -82,7 +90,7 @@ def test_describe_unknown_command_error_parity() -> None:
     rs = _run_rs("describe", "--command", "nonexistent", "--json")
     assert py.returncode == 2
     assert rs.returncode == 2
-    assert json.loads(py.stdout) == json.loads(rs.stdout)
+    assert _norm_env(json.loads(py.stdout)) == _norm_env(json.loads(rs.stdout))
 
 
 def test_doctor_runtimes_and_root_parity(tmp_path: Path) -> None:
@@ -96,8 +104,9 @@ def test_doctor_runtimes_and_root_parity(tmp_path: Path) -> None:
     rs_env = json.loads(rs.stdout)
 
     assert py_env["ok"] is True and rs_env["ok"] is True
-    assert py_env["meta"] == rs_env["meta"]
-    assert py_env["data"]["package"] == rs_env["data"]["package"]
+    assert _norm_env(py_env)["meta"] == _norm_env(rs_env)["meta"]
+    assert py_env["data"]["package"]["name"] == rs_env["data"]["package"]["name"]
+    assert rs_env["data"]["package"]["version"] == "0.2.0"
     assert py_env["data"]["runtimes"] == rs_env["data"]["runtimes"]
     assert py_env["data"]["root"] == rs_env["data"]["root"]
     assert rs_env["data"]["extras"]["history"] == "installed"
@@ -112,7 +121,7 @@ def test_plan_create_parity_all_runtimes(tmp_path: Path, runtime: str) -> None:
     rs = _run_rs("plan", "create", "--runtime", runtime, "--cwd", str(proj), "--model", "demo-model", "--json")
     assert py.returncode == 0
     assert rs.returncode == 0
-    assert json.loads(py.stdout) == json.loads(rs.stdout)
+    assert _norm_env(json.loads(py.stdout)) == _norm_env(json.loads(rs.stdout))
 
 
 def test_plan_create_error_parity(tmp_path: Path) -> None:
@@ -129,7 +138,7 @@ def test_plan_create_error_parity(tmp_path: Path) -> None:
         rs_env = json.loads(rs.stdout)
         assert py_env["ok"] is False and rs_env["ok"] is False
         assert py_env["error"]["code"] == rs_env["error"]["code"]
-        assert py_env["meta"] == rs_env["meta"]
+        assert _norm_env(py_env)["meta"] == _norm_env(rs_env)["meta"]
 
 
 @pytest.mark.parametrize("runtime", ALL_RUNTIMES)
@@ -154,7 +163,7 @@ def test_plan_resume_parity_all_runtimes(tmp_path: Path, runtime: str) -> None:
     rs = _run_rs(*args)
     assert py.returncode == 0
     assert rs.returncode == 0
-    assert json.loads(py.stdout) == json.loads(rs.stdout)
+    assert _norm_env(json.loads(py.stdout)) == _norm_env(json.loads(rs.stdout))
 
 
 def test_usage_error_envelope_parity() -> None:
@@ -169,7 +178,7 @@ def test_usage_error_envelope_parity() -> None:
     assert py_env["data"] is None and rs_env["data"] is None
     assert py_env["error"]["code"] == "usage_error"
     assert rs_env["error"]["code"] == "usage_error"
-    assert py_env["meta"] == rs_env["meta"]
+    assert _norm_env(py_env)["meta"] == _norm_env(rs_env)["meta"]
     assert rs_env["error"]["hint"]
     assert rs_env["error"]["next_commands"]
 
@@ -225,7 +234,7 @@ def test_session_list_empty_readonly_parity(tmp_path: Path) -> None:
     py = _run_py(*args)
     rs = _run_rs(*args)
     assert py.returncode == 0 and rs.returncode == 0
-    assert json.loads(py.stdout) == json.loads(rs.stdout)
+    assert _norm_env(json.loads(py.stdout)) == _norm_env(json.loads(rs.stdout))
     assert not root.exists(), "session list must never create storage"
 
 

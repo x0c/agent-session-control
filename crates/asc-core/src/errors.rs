@@ -192,7 +192,10 @@ mod tests {
     #[test]
     fn envelope_serialization_preserves_required_keys() {
         let mut meta = Map::new();
-        meta.insert("version".into(), Value::String("0.1.5".into()));
+        meta.insert(
+            "version".into(),
+            Value::String(env!("CARGO_PKG_VERSION").into()),
+        );
         let env = ControlError::usage("bad flag")
             .with_hint("check describe")
             .to_envelope(meta);

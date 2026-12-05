@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "asc-acp"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "asc-core",
  "serde",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "asc-cli"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "asc-acp",
  "asc-core",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "asc-core"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "serde",

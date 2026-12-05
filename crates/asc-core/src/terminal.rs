@@ -460,7 +460,9 @@ impl TmuxBackend {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                ControlError::unavailable(format!("Cannot chmod launchers dir: {e}"))
+            })?;
         }
         let path = dir.join(format!("asc-env-{}.sh", Uuid::new_v4().simple()));
         let mut script = String::from("#!/bin/sh\nrm -f -- \"$0\"\n");
@@ -478,13 +480,31 @@ impl TmuxBackend {
             script.push_str(&format!("export {k}={}\n", Self::shell_single_quote(v)));
         }
         script.push_str("exec \"$@\"\n");
-        fs::write(&path, script.as_bytes())
-            .map_err(|e| ControlError::unavailable(format!("Cannot write env launcher: {e}")))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                ControlError::unavailable(format!("Cannot chmod env launcher: {e}"))
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(&path)
+                .map_err(|e| {
+                    ControlError::unavailable(format!("Cannot create env launcher: {e}"))
+                })?;
+            file.write_all(script.as_bytes()).map_err(|e| {
+                let _ = fs::remove_file(&path);
+                ControlError::unavailable(format!("Cannot write env launcher: {e}"))
+            })?;
+            file.sync_all().map_err(|e| {
+                let _ = fs::remove_file(&path);
+                ControlError::unavailable(format!("Cannot flush env launcher: {e}"))
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&path, script.as_bytes()).map_err(|e| {
+                ControlError::unavailable(format!("Cannot write env launcher: {e}"))
             })?;
         }
         Ok(path)

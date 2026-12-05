@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/asc-core",
+    "crates/asc-cli",
+    "crates/asc-acp",
+]
+
+[workspace.package]
+version = "0.1.5"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/x0c/agent-session-control"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sesskit-core = { git = "https://github.com/x0c/sesskit", rev = "a7a2faf80a8fdf2ed39f09ea83e1493fad925f77" }
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = false

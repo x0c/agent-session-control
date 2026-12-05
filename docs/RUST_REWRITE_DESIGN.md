@@ -200,4 +200,14 @@ with `pyproject.toml` during M1–M4:
   `-32600`/`-32601`/`-32602`/`-32002` errors, and v1 `require_stdio_mcp_baseline`
   refusal for `cursor`/`pi`/`antigravity`. Verified 27 Rust tests + 35/35
   black-box CLI/stdio parity tests, `cargo fmt` & strict `clippy` clean.
-- [ ] **M5**: CI/release workflows, consumer cutover, and Python retirement.
+- [x] **M5-a (Rust release readiness & local install)**: Added standalone Rust
+  integration suite (`crates/asc-cli/tests/cli_integration.rs`), split Rust CI
+  (`.github/workflows/rust-ci.yml`) and 4-platform release workflow
+  (`.github/workflows/rust-release.yml`), `.githooks/pre-push` (`core.hooksPath`),
+  and installed the `--release` native binary to `~/.local/bin/agent-session-control`.
+  Verified 31 Rust tests + 35/35 black-box parity tests, `cargo fmt` & strict
+  `clippy --locked` clean.
+- [ ] **M5-b (Python retirement)**: Gated on downstream consumer cutover
+  (`Corral/cli/src/corral/{control,control_worker,embed,terminal_navigation_state}.py`
+  still imports `agent_session_control` in Python). Retain `src/agent_session_control/`
+  and `pyproject.toml` until `Corral` migrates to the native Rust binary/crates.

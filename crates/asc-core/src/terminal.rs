@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::errors::ControlError;
+use crate::runtime::composer_region;
 
 pub const DEFAULT_CALL_TIMEOUT_SECS: f64 = 10.0;
 const INTERRUPT_PRESS_GAP_MS: u64 = 120;
@@ -442,10 +443,59 @@ impl TmuxBackend {
         self.is_owned(pane) && self.liveness(pane) == "alive"
     }
 
+    fn shell_single_quote(raw: &str) -> String {
+        format!("'{}'", raw.replace('\'', "'\"'\"'"))
+    }
+
+    /// Write a `0o700` self-unlinking POSIX shell launcher carrying private env
+    /// exports so secrets never appear in tmux `-e` argv AND still reach panes
+    /// started on an already-running tmux server.
+    fn write_private_env_launcher(
+        &self,
+        private_env: &BTreeMap<String, String>,
+    ) -> Result<PathBuf, ControlError> {
+        let dir = self.root.join("launchers");
+        fs::create_dir_all(&dir)
+            .map_err(|e| ControlError::unavailable(format!("Cannot create launchers dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        let path = dir.join(format!("asc-env-{}.sh", Uuid::new_v4().simple()));
+        let mut script = String::from("#!/bin/sh\nrm -f -- \"$0\"\n");
+        for (k, v) in private_env {
+            let valid_key = k
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid_key {
+                return Err(ControlError::usage(format!(
+                    "Unsafe private env key: {k:?}"
+                )));
+            }
+            script.push_str(&format!("export {k}={}\n", Self::shell_single_quote(v)));
+        }
+        script.push_str("exec \"$@\"\n");
+        fs::write(&path, script.as_bytes())
+            .map_err(|e| ControlError::unavailable(format!("Cannot write env launcher: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                ControlError::unavailable(format!("Cannot chmod env launcher: {e}"))
+            })?;
+        }
+        Ok(path)
+    }
+
     /// Host a new command in an isolated tmux session and persist ownership.
     ///
-    /// Private env values are passed to the tmux child via `Command::env` or
-    /// a private env wrapper so secrets never appear on tmux `-e` argv.
+    /// When `private_env` is non-empty, a `0o700` self-unlinking wrapper exports
+    /// secrets into the pane process before `exec`ing `argv` — guaranteeing
+    /// secrets never appear on tmux argv and always reach panes launched on an
+    /// already-running tmux server.
     pub fn host(
         &self,
         runtime: &str,
@@ -463,6 +513,12 @@ impl TmuxBackend {
             .unwrap_or_else(|| self.new_ident());
         let pane = pane_name_for(&self.namespace, runtime, &ident_str);
 
+        let launcher_path = if private_env.is_empty() {
+            None
+        } else {
+            Some(self.write_private_env_launcher(private_env)?)
+        };
+
         let mut cmd = Command::new("tmux");
         cmd.arg("-L")
             .arg(&self.socket)
@@ -476,20 +532,25 @@ impl TmuxBackend {
         if let Some(dir) = cwd {
             cmd.arg("-c").arg(dir);
         }
-        // Pass private_env via process environment (never via tmux `-e` argv)
-        // and propagate only the key names via tmux's `update-environment` if needed.
-        for (k, v) in private_env {
-            cmd.env(k, v);
+        cmd.arg("--");
+        if let Some(ref launcher) = launcher_path {
+            cmd.arg(launcher);
         }
-        cmd.arg("--").args(argv);
+        cmd.args(argv);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let out = cmd.output().map_err(|e| {
+            if let Some(ref launcher) = launcher_path {
+                let _ = fs::remove_file(launcher);
+            }
             ControlError::unavailable(format!("Failed to launch tmux session: {e}"))
         })?;
         if !out.status.success() {
+            if let Some(ref launcher) = launcher_path {
+                let _ = fs::remove_file(launcher);
+            }
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(ControlError::upstream_failure(format!(
                 "tmux new-session failed for {pane}: {stderr}"
@@ -603,6 +664,51 @@ impl TmuxBackend {
         Ok(())
     }
 
+    /// Submit text with runtime-specific composer-region verification.
+    ///
+    /// Never blindly re-pastes after uncertain delivery; retries `Enter` at most
+    /// once when the composer box still visibly holds the pasted snippet.
+    pub fn submit_text_verified(
+        &self,
+        pane: &str,
+        text: &str,
+        runtime_id: &str,
+        submit: bool,
+    ) -> Result<(), ControlError> {
+        self.paste_text(pane, text)?;
+        if !submit {
+            return Ok(());
+        }
+        let needle: String = text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or(text)
+            .trim()
+            .chars()
+            .take(24)
+            .collect();
+        thread::sleep(Duration::from_millis(80));
+        self.send_keys(pane, &["Enter"])?;
+        if needle.is_empty() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(120));
+        if let Some(screen) = self.capture(pane) {
+            if let Ok(Some(box_text)) = composer_region(runtime_id, &screen) {
+                if box_text.contains(&needle) {
+                    self.send_keys(pane, &["Enter"])?;
+                    thread::sleep(Duration::from_millis(120));
+                }
+            }
+        }
+        if self.liveness(pane) != "alive" {
+            return Err(ControlError::uncertain_delivery(
+                "Pane exited immediately after text submission.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn interrupt(&self, pane: &str, keys: &[String]) -> Result<(), ControlError> {
         let effective: Vec<&str> = if keys.is_empty() {
             vec!["Escape"]
@@ -697,6 +803,58 @@ mod tests {
 
         assert!(backend.close(&pane).expect("close pane"));
         assert!(!backend.live_owned(&pane));
+        backend.kill_server();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn private_env_reaches_second_session_on_existing_server_without_argv_leak() {
+        let root = env::temp_dir().join(format!("asc_tmux_env_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).expect("temp dir");
+        let backend = TmuxBackend::new(root.clone(), "envns", None);
+        if !backend.available() {
+            let _ = fs::remove_dir_all(root);
+            return;
+        }
+        let (pane1, _) = backend
+            .host(
+                "codex",
+                &["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                Some("/tmp"),
+                &BTreeMap::new(),
+                Some("aaaa1111"),
+            )
+            .expect("host pane1");
+
+        let mut secret_env = BTreeMap::new();
+        secret_env.insert("ASC_TEST_SECRET".into(), "s3cr3t-value-99".into());
+        let (pane2, _) = backend
+            .host(
+                "codex",
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'GOT=%s\n' \"$ASC_TEST_SECRET\"; sleep 30".into(),
+                ],
+                Some("/tmp"),
+                &secret_env,
+                Some("bbbb2222"),
+            )
+            .expect("host pane2");
+
+        thread::sleep(Duration::from_millis(250));
+        let screen = backend.capture(&pane2).unwrap_or_default();
+        assert!(
+            screen.contains("GOT=s3cr3t-value-99"),
+            "expected private env in pane2, got: {screen:?}"
+        );
+        let remaining: Vec<_> = fs::read_dir(root.join("launchers"))
+            .map(|rd| rd.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        assert!(remaining.is_empty(), "launcher script must self-unlink");
+
+        let _ = backend.close(&pane2);
+        let _ = backend.close(&pane1);
         backend.kill_server();
         let _ = fs::remove_dir_all(root);
     }

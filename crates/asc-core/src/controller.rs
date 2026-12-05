@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use crate::correlation::{project_event, wire_prompt, DEFAULT_NAMESPACE as CORR_NS};
+use crate::correlation::{own_message, project_event, wire_prompt, DEFAULT_NAMESPACE as CORR_NS};
 use crate::errors::ControlError;
 use crate::history::HistoryObserver;
 use crate::models::{
@@ -404,7 +404,98 @@ impl LocalController {
         }
     }
 
+    /// Evaluate `queue_timeout_at` on undispatched queued runs before admission
+    /// or dispatch so an expired run never dispatches late.
+    pub fn expire_queued_runs(&self, now_unix: f64) -> Result<Vec<String>, ControlError> {
+        let store = self.run_store()?;
+        let mut expired = Vec::new();
+        for run in store.unsettled()? {
+            let is_queued = run.get("delivery").and_then(Value::as_str) == Some("accepted")
+                && run.get("execution").and_then(Value::as_str) == Some("queued");
+            let deadline = run.get("queue_timeout_at").and_then(Value::as_f64);
+            if is_queued && deadline.is_some_and(|dl| now_unix >= dl) {
+                if let Some(run_id) = run.get("run_id").and_then(Value::as_str) {
+                    let mut changes = Map::new();
+                    changes.insert("delivery".into(), Value::String("rejected".into()));
+                    changes.insert("execution".into(), Value::String("failed".into()));
+                    changes.insert(
+                        "error".into(),
+                        json!({"code": "queue_timeout", "message": "queued run expired before dispatch"}),
+                    );
+                    let expected = run.get("version").and_then(Value::as_str);
+                    if store
+                        .update(run_id, &changes, None, expected, false, None)
+                        .is_ok()
+                    {
+                        expired.push(run_id.to_string());
+                    }
+                }
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Bind a hosted session to its exact native history by proving our run
+    /// marker inside `user_message` events (never guessing from cwd or mtime).
+    pub fn bind_native_session(
+        &self,
+        session_id: &str,
+        actor: &str,
+    ) -> Result<Option<SessionRow>, ControlError> {
+        let mut row = self.sessions().get(session_id)?;
+        if row.native_id.is_some() && row.history_path.is_some() {
+            return Ok(Some(row));
+        }
+        let store = self.run_store()?;
+        let session_runs: Vec<String> = store
+            .unsettled()?
+            .into_iter()
+            .filter(|r| r.get("session_ref").and_then(Value::as_str) == Some(session_id))
+            .filter_map(|r| r.get("run_id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if session_runs.is_empty() {
+            return Ok(None);
+        }
+        let candidates =
+            self.history()
+                .list_native_sessions(Some(&row.runtime), Some(&row.cwd), 30)?;
+        for cand in candidates {
+            let (Some(nid), Some(path_str)) = (
+                cand.get("id").and_then(Value::as_str),
+                cand.get("path").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let Ok(obs) = self
+                .history()
+                .read_activity(&row.runtime, nid, Path::new(path_str))
+            else {
+                continue;
+            };
+            let matched = obs.events.iter().any(|ev| {
+                ev.get("type").and_then(Value::as_str) == Some("user_message")
+                    && session_runs.iter().any(|rid| {
+                        own_message(
+                            ev.get("text").and_then(Value::as_str),
+                            rid,
+                            &self.marker_namespace,
+                        )
+                        .is_some()
+                    })
+            });
+            if matched {
+                row.native_id = Some(nid.to_string());
+                row.history_path = Some(path_str.to_string());
+                row.identity_evidence = Some("marker_verified".into());
+                let saved = self.sessions().put(row, actor, "session.bind")?;
+                return Ok(Some(saved));
+            }
+        }
+        Ok(None)
+    }
+
     fn poll_and_settle(&self, run_id: &str) -> Result<Value, ControlError> {
+        let _ = self.expire_queued_runs(now_unix_f64());
         let store = self.run_store()?;
         let record = store.get(run_id, false)?;
         if is_settled(record.get("execution").and_then(Value::as_str)) {
@@ -561,6 +652,7 @@ impl SessionController for LocalController {
         let blocks = normalize_prompt(prompt)?;
         let text = prompt_text(&blocks);
         let row = self.sessions().get(session_id)?;
+        let _ = self.expire_queued_runs(now_unix_f64());
         let store = self.run_store()?;
 
         let active_for_target: Vec<Value> = store
@@ -606,7 +698,10 @@ impl SessionController for LocalController {
                 let backend = self.backend();
                 if backend.live_owned(pane) {
                     let wired = wire_prompt(&run_id, "initial", &text, &self.marker_namespace);
-                    if backend.submit_text(pane, &wired, true).is_ok() {
+                    if backend
+                        .submit_text_verified(pane, &wired, &row.runtime, true)
+                        .is_ok()
+                    {
                         let mut changes = Map::new();
                         changes.insert("delivery".into(), Value::String("submitted".into()));
                         changes.insert("execution".into(), Value::String("running".into()));
@@ -787,6 +882,33 @@ mod tests {
         let err = ctrl.sessions().get("ses_missing").expect_err("not found");
         assert_eq!(err.code, "not_found");
         assert!(!ctrl.sessions().exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn expire_queued_runs_settles_expired_before_dispatch() {
+        let root =
+            std::env::temp_dir().join(format!("asc_expire_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let ctrl = LocalController::new(Some(root.clone()), Some("default"));
+        let store = ctrl.run_store().expect("store");
+        let mut initial = Map::new();
+        initial.insert("session_ref".into(), Value::String("ses_1".into()));
+        initial.insert("delivery".into(), Value::String("accepted".into()));
+        initial.insert("execution".into(), Value::String("queued".into()));
+        initial.insert("queue_timeout_at".into(), json!(1000.0));
+        let (rec, _) = store
+            .create("alice", "req-exp-1", &json!({"p": 1}), &initial)
+            .expect("create");
+        let run_id = rec["run_id"].as_str().unwrap().to_string();
+
+        let expired = ctrl.expire_queued_runs(1001.0).expect("expire");
+        assert_eq!(expired, vec![run_id.clone()]);
+        let settled = store.get(&run_id, false).expect("get");
+        assert_eq!(settled["delivery"], "rejected");
+        assert_eq!(settled["execution"], "failed");
+        assert_eq!(settled["error"]["code"], "queue_timeout");
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

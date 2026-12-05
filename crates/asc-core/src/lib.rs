@@ -4,11 +4,17 @@
 //! describing CLI commands, or building launch plans never spawns processes,
 //! creates storage, or mutates global runtime configuration.
 
+pub mod correlation;
 pub mod describe;
 pub mod errors;
 pub mod models;
 pub mod runtime;
+pub mod store;
 
+pub use correlation::{
+    build_result, compact_event, correlate, marker, own_message, project_event, validate_prompt,
+    wire_prompt, DEFAULT_NAMESPACE as CORRELATION_DEFAULT_NAMESPACE,
+};
 pub use errors::{
     ok_envelope, ControlError, Envelope, ErrorPayload, CODE_CONFLICT, CODE_CREATE_EXHAUSTED,
     CODE_IDEMPOTENCY_CONFLICT, CODE_LOST_OWNERSHIP, CODE_MODEL_UNSUPPORTED, CODE_NOT_AUTHORIZED,
@@ -21,8 +27,15 @@ pub use models::{
     RunResult, RunState, SessionHandle, LEGACY_RESOURCE_BLOCK, RESOURCE_LINK_BLOCK, TEXT_BLOCK,
 };
 pub use runtime::{
-    builtin_profiles, describe_runtimes, is_available, McpChannel, McpDescriptor,
-    RuntimeDescriptor, RuntimeProfile, BUILTIN_RUNTIME_IDS,
+    build_create_plan, build_resume_plan, builtin_profiles, check_executable, composer_region,
+    default_registry, describe_runtimes, display_argv, is_available, validate_mcp_servers,
+    CreatePlanOptions, LaunchPlan, McpChannel, McpDescriptor, McpServer, ResumePlanOptions,
+    ResumeSessionMapping, RuntimeDescriptor, RuntimeProfile, RuntimeRegistry, BUILTIN_RUNTIME_IDS,
+};
+pub use store::{
+    canonical_json, default_home, digest, run_version, RunStore,
+    DEFAULT_NAMESPACE as STORE_DEFAULT_NAMESPACE, DEFAULT_SUPERVISOR, MAX_ACTIVE_RUNS,
+    SCHEMA_VERSION,
 };
 
 pub const PACKAGE_NAME: &str = "agent-session-control";

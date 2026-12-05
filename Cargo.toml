@@ -15,10 +15,13 @@ repository = "https://github.com/x0c/agent-session-control"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sesskit-core = { git = "https://github.com/x0c/sesskit", rev = "a7a2faf80a8fdf2ed39f09ea83e1493fad925f77" }
+sha2 = "0.10"
 thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [profile.release]
 lto = "thin"

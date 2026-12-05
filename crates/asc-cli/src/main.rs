@@ -11,7 +11,10 @@ use std::process::ExitCode;
 
 use asc_core::describe::describe_commands;
 use asc_core::errors::{ok_envelope, ControlError, EXIT_USAGE};
-use asc_core::runtime::describe_runtimes;
+use asc_core::runtime::{
+    build_create_plan, build_resume_plan, describe_runtimes, CreatePlanOptions, ResumePlanOptions,
+    ResumeSessionMapping,
+};
 use asc_core::{sesskit_core_linked, PACKAGE_NAME, VERSION};
 use clap::{error::ErrorKind, Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -56,6 +59,11 @@ enum Commands {
         #[arg(long, default_value = "default")]
         namespace: String,
     },
+    /// Pure launch/resume plan commands.
+    Plan {
+        #[command(subcommand)]
+        command: PlanCommands,
+    },
     /// Serve one runtime as an ACP agent over stdio (protocol-only stdout).
     Acp {
         #[arg(long)]
@@ -66,6 +74,34 @@ enum Commands {
         namespace: String,
         #[arg(long, default_value = "acp-client")]
         actor: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PlanCommands {
+    /// Pure fresh-launch plan (argv/cwd); never launches or writes state.
+    Create {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        runtime: String,
+        #[arg(long)]
+        cwd: String,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Pure native-resume plan for an exact session mapping; never launches.
+    Resume {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        runtime: String,
+        #[arg(long = "session-id")]
+        session_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        cwd: String,
     },
 }
 
@@ -138,6 +174,28 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+fn validate_cwd(raw: &str) -> Result<String, ControlError> {
+    let expanded = expand_tilde(raw);
+    if !expanded.is_absolute() {
+        return Err(ControlError::usage(
+            "--cwd must be an absolute project path.",
+        ));
+    }
+    let resolved = std::fs::canonicalize(&expanded).map_err(|_| {
+        ControlError::not_found(format!(
+            "The project directory does not exist: {}.",
+            expanded.display()
+        ))
+    })?;
+    if !resolved.is_dir() {
+        return Err(ControlError::not_found(format!(
+            "The project directory does not exist: {}.",
+            resolved.display()
+        )));
+    }
+    Ok(resolved.to_string_lossy().to_string())
+}
+
 fn path_writable(path: &Path) -> bool {
     let target = if path.exists() {
         path
@@ -180,7 +238,7 @@ fn cmd_doctor(root: Option<&str>, namespace: &str) -> Value {
             "acp": format!("planned ({})", asc_acp::ACP_SCHEMA_BASELINE),
             "history": if sesskit_core_linked() { "installed" } else { "missing" },
         },
-        "engine": "m1-foundation",
+        "engine": "m2-core-store",
         "runtimes": describe_runtimes(),
         "root": {
             "path": resolved_root.to_string_lossy(),
@@ -188,6 +246,45 @@ fn cmd_doctor(root: Option<&str>, namespace: &str) -> Value {
             "writable": writable,
         },
     })
+}
+
+fn cmd_plan_create(runtime: &str, cwd: &str, model: Option<&str>) -> Result<Value, ControlError> {
+    let resolved_cwd = validate_cwd(cwd)?;
+    let plan = build_create_plan(
+        runtime,
+        Some(&resolved_cwd),
+        &CreatePlanOptions {
+            model,
+            ..Default::default()
+        },
+    )?;
+    Ok(json!({
+        "dry_run": true,
+        "status": "planned",
+        "launch": plan.to_json(false),
+    }))
+}
+
+fn cmd_plan_resume(
+    runtime: &str,
+    session_id: &str,
+    path: &str,
+    cwd: &str,
+) -> Result<Value, ControlError> {
+    let plan = build_resume_plan(
+        runtime,
+        &ResumeSessionMapping {
+            id: Some(session_id),
+            path: Some(path),
+            cwd: Some(cwd),
+        },
+        &ResumePlanOptions::default(),
+    )?;
+    Ok(json!({
+        "dry_run": true,
+        "status": "planned",
+        "launch": plan.to_json(false),
+    }))
 }
 
 fn is_acp_invocation(args: &[String]) -> bool {
@@ -230,6 +327,27 @@ fn run() -> i32 {
             root,
             namespace,
         } => emit_ok(cmd_doctor(root.as_deref(), &namespace), json),
+        Commands::Plan { command } => match command {
+            PlanCommands::Create {
+                json,
+                runtime,
+                cwd,
+                model,
+            } => match cmd_plan_create(&runtime, &cwd, model.as_deref()) {
+                Ok(data) => emit_ok(data, json),
+                Err(err) => emit_error(&err),
+            },
+            PlanCommands::Resume {
+                json,
+                runtime,
+                session_id,
+                path,
+                cwd,
+            } => match cmd_plan_resume(&runtime, &session_id, &path, &cwd) {
+                Ok(data) => emit_ok(data, json),
+                Err(err) => emit_error(&err),
+            },
+        },
         Commands::Acp { .. } => {
             let _ = writeln!(
                 io::stderr(),

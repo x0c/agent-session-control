@@ -173,7 +173,14 @@ with `pyproject.toml` during M1–M4:
   (`version`/`describe`/`doctor` + usage-error envelopes + protocol-clean `acp`
   stderr), and `tests/test_rust_cli_parity.py` (7 Rust unit tests + 12/12
   black-box CLI parity tests, `cargo fmt` & strict `clippy` clean).
-- [ ] **M2**: `runtime`, `correlation`, `store`, and `plan create`/`plan resume`.
+- [x] **M2**: Ported full `runtime.rs` (pure launch/resume plans, secret-safe
+  MCP encoding, `display_argv` redaction, 6-runtime `composer_region`),
+  `correlation.rs` (`marker`, `wire_prompt`, `own_message`, `project_event`,
+  `compact_event`, `correlate`, `build_result`), and SQLite `store.rs`
+  (`RunStore` with Python-compatible `canonical_json` / `digest` / `run_version`,
+  same-transaction audit, `cancel_queued`, `withdraw_message`), plus `plan
+  create`/`plan resume` in `asc-cli`. Verified 17 Rust tests, 25/25 black-box
+  CLI parity tests across all 6 runtimes, `cargo fmt` & strict `clippy` clean.
 - [ ] **M3**: `terminal`, `history` (`sesskit-core`), `supervisor`,
   `controller`, `besteffort`, and `session`/`run` CLI commands.
 - [ ] **M4**: `asc-acp` ACP v1 stdio adapter (`schema-v1.27.0`).

@@ -210,8 +210,29 @@ with `pyproject.toml` during M1–M4:
 - [ ] **M5-b (Python retirement — Path B adopted 2026-12-05)**: No PyO3 bridge
   will be added between Python `Corral` and `asc-core` (keeps modules decoupled
   and avoids transitional glue). Legacy Python `Corral` remains pinned to the
-  frozen `v0.1.5` Python archive wheel while Rust `Corral` (`corral-tui-rs`)
-  consumes `asc-core` / `asc-acp` (and `sesskit-core`) directly as pure-Rust
-  crates or over the standalone CLI/ACP boundary. Once Rust `Corral` replaces
-  the Python host, remove `src/agent_session_control/`, `pyproject.toml`, and
-  `uv.lock`.
+  frozen `v0.1.5` Python archive wheel while Rust `Corral` (`corral-rs` +
+  `corral-tui-rs`) consumes `asc-core` / `asc-acp` (and `sesskit-core`) directly
+  as pure-Rust crates pinned to remote commits. Once Rust `Corral` replaces
+  the Python host completely, remove `src/agent_session_control/`,
+  `pyproject.toml`, and `uv.lock`.
+- [x] **Post-v0.2.0 hardening (`cf5b63d`, 2026-12-05)**:
+  - `asc-core/src/controller.rs`: `poll_and_settle()` automatically calls
+    `bind_native_session()` when `native_id`/`history_path` are unset;
+    `start_turn()` serializes admission via `session_admission_lock`, assigns
+    default `queue_timeout_at`, surfaces non-`uncertain_delivery` submit errors
+    (marking runs `rejected`/`failed` instead of swallowing), and
+    `dispatch_next_queued_run()` dispatches queued runs upon settlement.
+  - `asc-core/src/terminal.rs`: `run_tmux()` enforces
+    `ServerBinding.call_timeout_secs` via pipe-reader threads + `try_wait`
+    deadline + kill/reap; `submit_text()` and `submit_text_verified()` hold a
+    single `PaneInputLockGuard` across `paste + Enter + verify` and re-check
+    composer clearance after the single `Enter` retry; `PaneRegistry::record()`
+    uses `pid + uuid` atomic `0o600` temp files.
+  - `asc-acp/src/lib.rs`: `serve_stdio()` uses `std::thread::scope` + dedicated
+    stdout writer thread so ACP v1 stays responsive to `session/cancel` during
+    active turns and ACP v2 emits `agent_message` + `state_update: idle` when
+    turns settle.
+  - Pinned `sesskit-core` to `97a4bd7`; verified 33 Rust tests + strict clippy
+    clean, pushed `cf5b63d` to `origin/main`, and installed `--release` binary
+    to `~/.local/bin/agent-session-control`. Cross-project invariants are
+    promoted to `~/.config/agentsync/docs/AGENT_SESSION_INTEGRATION_GUIDE.md`.

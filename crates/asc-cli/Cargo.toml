@@ -16,3 +16,4 @@ asc-acp = { path = "../asc-acp" }
 asc-core = { path = "../asc-core" }
 clap.workspace = true
 serde_json.workspace = true
+uuid.workspace = true

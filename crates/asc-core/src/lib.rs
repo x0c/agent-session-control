@@ -4,13 +4,26 @@
 //! describing CLI commands, or building launch plans never spawns processes,
 //! creates storage, or mutates global runtime configuration.
 
+pub mod besteffort;
+pub mod controller;
 pub mod correlation;
 pub mod describe;
 pub mod errors;
+pub mod history;
 pub mod models;
 pub mod runtime;
 pub mod store;
+pub mod supervisor;
+pub mod terminal;
 
+pub use besteffort::{
+    create_session_best_effort, BestEffortAttempt, BestEffortOptions, BestEffortResult,
+    DEFAULT_ATTEMPTS_PER_RUNTIME, DEFAULT_BACKOFF_BASE, DEFAULT_BACKOFF_CAP,
+    DEFAULT_CONFIRM_WINDOW,
+};
+pub use controller::{
+    sessions_filename, LocalController, SessionController, SessionRegistry, SessionRow,
+};
 pub use correlation::{
     build_result, compact_event, correlate, marker, own_message, project_event, validate_prompt,
     wire_prompt, DEFAULT_NAMESPACE as CORRELATION_DEFAULT_NAMESPACE,
@@ -22,6 +35,7 @@ pub use errors::{
     CODE_UNCERTAIN_DELIVERY, CODE_UNSUPPORTED, CODE_UPSTREAM_FAILURE, CODE_USAGE, EXIT_AUTH,
     EXIT_CONFLICT, EXIT_ERROR, EXIT_NOT_FOUND, EXIT_TIMEOUT, EXIT_USAGE,
 };
+pub use history::{ActivityObservation, HistoryObserver};
 pub use models::{
     normalize_prompt, prompt_text, resource_link, text_block, ContentBlock, ControlEvent,
     RunResult, RunState, SessionHandle, LEGACY_RESOURCE_BLOCK, RESOURCE_LINK_BLOCK, TEXT_BLOCK,
@@ -36,6 +50,11 @@ pub use store::{
     canonical_json, default_home, digest, run_version, RunStore,
     DEFAULT_NAMESPACE as STORE_DEFAULT_NAMESPACE, DEFAULT_SUPERVISOR, MAX_ACTIVE_RUNS,
     SCHEMA_VERSION,
+};
+pub use supervisor::observation_changes;
+pub use terminal::{
+    blocked_input_cause, pane_name_for, socket_name_for, PaneInputLockGuard, PaneRecord,
+    PaneRegistry, ServerBinding, TmuxBackend, DEFAULT_CALL_TIMEOUT_SECS,
 };
 
 pub const PACKAGE_NAME: &str = "agent-session-control";

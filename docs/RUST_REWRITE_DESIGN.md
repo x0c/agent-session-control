@@ -181,7 +181,13 @@ with `pyproject.toml` during M1–M4:
   same-transaction audit, `cancel_queued`, `withdraw_message`), plus `plan
   create`/`plan resume` in `asc-cli`. Verified 17 Rust tests, 25/25 black-box
   CLI parity tests across all 6 runtimes, `cargo fmt` & strict `clippy` clean.
-- [ ] **M3**: `terminal`, `history` (`sesskit-core`), `supervisor`,
-  `controller`, `besteffort`, and `session`/`run` CLI commands.
+- [x] **M3**: Ported `terminal.rs` (`TmuxBackend`, `ServerBinding`, `PaneRegistry`,
+  stdlib advisory `PaneInputLockGuard`, isolated-socket real-tmux test),
+  `history.rs` (direct in-process `sesskit-core` `read_activity` / `run_list`),
+  `supervisor.rs` (lossless terminal & superseded-turn settlement),
+  `controller.rs` (`SessionRegistry` + `LocalController`), `besteffort.rs`, and
+  all `session`/`run` CLI commands (including `--follow` JSONL). Verified 24
+  Rust tests, 31/31 black-box CLI parity & Python↔Rust SQLite interop tests,
+  `cargo fmt` & strict `clippy` clean.
 - [ ] **M4**: `asc-acp` ACP v1 stdio adapter (`schema-v1.27.0`).
 - [ ] **M5**: CI/release workflows, consumer cutover, and Python retirement.

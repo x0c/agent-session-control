@@ -1,0 +1,792 @@
+//! Durable session registry and `LocalController` engine.
+//!
+//! Mirrors Python `agent_session_control.controller`:
+//! - `_SessionRegistry` schema (`sessions.sqlite3`, `PRAGMA user_version = 1`,
+//!   same-transaction audit, read-only queries never create storage).
+//! - Side-effect-free `LocalController::new(root, namespace)`.
+//! - Composes `RunStore`, `TmuxBackend`, `HistoryObserver`, and `supervisor`.
+
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use crate::correlation::{project_event, wire_prompt, DEFAULT_NAMESPACE as CORR_NS};
+use crate::errors::ControlError;
+use crate::history::HistoryObserver;
+use crate::models::{
+    normalize_prompt, prompt_text, ControlEvent, RunResult, RunState, SessionHandle,
+};
+use crate::runtime::{
+    build_create_plan, build_resume_plan, check_executable, default_registry, describe_runtime,
+    CreatePlanOptions, ResumePlanOptions, ResumeSessionMapping,
+};
+use crate::store::{default_home, is_settled, RunStore, DEFAULT_NAMESPACE};
+use crate::supervisor::observation_changes;
+use crate::terminal::{ServerBinding, TmuxBackend};
+
+const SESSIONS_DB_DEFAULT: &str = "sessions.sqlite3";
+const LIST_PAGE_SIZE: usize = 50;
+
+const SESSIONS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions(
+    id TEXT PRIMARY KEY, runtime TEXT NOT NULL, cwd TEXT NOT NULL,
+    native_id TEXT, instance_id TEXT, pane TEXT, title TEXT, history_path TEXT,
+    identity_evidence TEXT, status TEXT NOT NULL, actor TEXT NOT NULL,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS audit(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL,
+    target TEXT NOT NULL, timestamp REAL NOT NULL);
+"#;
+
+pub fn sessions_filename(namespace: &str) -> String {
+    if namespace == DEFAULT_NAMESPACE || namespace.is_empty() {
+        return SESSIONS_DB_DEFAULT.to_string();
+    }
+    let safe: String = namespace
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe = if safe.is_empty() { "default" } else { &safe };
+    format!("sessions.{safe}.sqlite3")
+}
+
+fn now_unix_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn map_sqlite_err(err: rusqlite::Error) -> ControlError {
+    ControlError::unavailable(format!("Session registry SQLite error: {err}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub runtime: String,
+    pub cwd: String,
+    pub native_id: Option<String>,
+    pub instance_id: Option<String>,
+    pub pane: Option<String>,
+    pub title: Option<String>,
+    pub history_path: Option<String>,
+    pub identity_evidence: Option<String>,
+    pub status: String,
+    pub actor: String,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+impl SessionRow {
+    pub fn to_handle(&self) -> SessionHandle {
+        SessionHandle {
+            id: self.id.clone(),
+            runtime: self.runtime.clone(),
+            cwd: self.cwd.clone(),
+            native_id: self.native_id.clone(),
+            instance_id: self.instance_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionRegistry {
+    pub root: PathBuf,
+    pub path: PathBuf,
+}
+
+impl SessionRegistry {
+    pub fn new(root: PathBuf, namespace: &str) -> Self {
+        let path = root.join(sessions_filename(namespace));
+        Self { root, path }
+    }
+
+    pub fn exists(&self) -> bool {
+        self.path.is_file()
+    }
+
+    fn open_read(&self) -> Result<Connection, ControlError> {
+        if !self.path.is_file() {
+            return Err(
+                ControlError::not_found("no controlled sessions exist yet").with_hint(
+                    "Create one first: session create --runtime <runtime> --cwd <project-dir>.",
+                ),
+            );
+        }
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sqlite_err)?;
+        conn.busy_timeout(Duration::from_secs(15))
+            .map_err(map_sqlite_err)?;
+        Ok(conn)
+    }
+
+    fn open_write(&self) -> Result<Connection, ControlError> {
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| ControlError::unavailable(format!("Cannot create session root: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700));
+        }
+        if self
+            .path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(ControlError::conflict(
+                "the session registry must not be a symlink",
+            ));
+        }
+        let conn = Connection::open(&self.path).map_err(map_sqlite_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        conn.busy_timeout(Duration::from_secs(15))
+            .map_err(map_sqlite_err)?;
+        conn.execute_batch(SESSIONS_SCHEMA)
+            .map_err(map_sqlite_err)?;
+        let current: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(map_sqlite_err)?;
+        if current > 1 {
+            return Err(ControlError::new(
+                "store_too_new",
+                "session registry was written by a newer version",
+                crate::errors::EXIT_CONFLICT,
+            ));
+        }
+        if current < 1 {
+            conn.execute_batch("PRAGMA user_version=1;")
+                .map_err(map_sqlite_err)?;
+        }
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(map_sqlite_err)?;
+        Ok(conn)
+    }
+
+    fn row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+        Ok(SessionRow {
+            id: r.get(0)?,
+            runtime: r.get(1)?,
+            cwd: r.get(2)?,
+            native_id: r.get(3)?,
+            instance_id: r.get(4)?,
+            pane: r.get(5)?,
+            title: r.get(6)?,
+            history_path: r.get(7)?,
+            identity_evidence: r.get(8)?,
+            status: r.get(9)?,
+            actor: r.get(10)?,
+            created_at: r.get(11)?,
+            updated_at: r.get(12)?,
+        })
+    }
+
+    pub fn put(
+        &self,
+        mut row: SessionRow,
+        actor: &str,
+        action: &str,
+    ) -> Result<SessionRow, ControlError> {
+        let now = now_unix_f64();
+        row.updated_at = now;
+        let conn = self.open_write()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO sessions(id,runtime,cwd,native_id,instance_id,pane,title,\
+             history_path,identity_evidence,status,actor,created_at,updated_at)\
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                row.id,
+                row.runtime,
+                row.cwd,
+                row.native_id,
+                row.instance_id,
+                row.pane,
+                row.title,
+                row.history_path,
+                row.identity_evidence,
+                row.status,
+                actor,
+                row.created_at,
+                row.updated_at,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+        conn.execute(
+            "INSERT INTO audit(actor,action,target,timestamp) VALUES(?,?,?,?)",
+            params![actor, action, row.id, now],
+        )
+        .map_err(map_sqlite_err)?;
+        conn.execute_batch("COMMIT;").map_err(map_sqlite_err)?;
+        Ok(row)
+    }
+
+    pub fn get(&self, session_id: &str) -> Result<SessionRow, ControlError> {
+        let conn = self.open_read()?;
+        conn.query_row(
+            "SELECT id,runtime,cwd,native_id,instance_id,pane,title,history_path,\
+             identity_evidence,status,actor,created_at,updated_at FROM sessions WHERE id=?",
+            params![session_id],
+            Self::row_from_sql,
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => ControlError::not_found(format!(
+                "unknown controlled session: {session_id}"
+            ))
+            .with_hint(
+                "session list with the same --root/--namespace shows every session that exists.",
+            ),
+            other => map_sqlite_err(other),
+        })
+    }
+
+    pub fn list(&self, cwd: Option<&str>) -> Result<Vec<SessionRow>, ControlError> {
+        if !self.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = self.open_read()?;
+        let mut out = Vec::new();
+        if let Some(dir) = cwd {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id,runtime,cwd,native_id,instance_id,pane,title,history_path,\
+                     identity_evidence,status,actor,created_at,updated_at FROM sessions WHERE cwd=? ORDER BY created_at",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![dir], Self::row_from_sql)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id,runtime,cwd,native_id,instance_id,pane,title,history_path,\
+                     identity_evidence,status,actor,created_at,updated_at FROM sessions ORDER BY created_at",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], Self::row_from_sql)
+                .map_err(map_sqlite_err)?;
+            for row in rows {
+                out.push(row.map_err(map_sqlite_err)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Core controller port shared by the CLI, best-effort engine, and ACP adapter.
+pub trait SessionController {
+    fn capabilities(&self, runtime: &str) -> Result<Value, ControlError>;
+    fn create(
+        &self,
+        runtime: &str,
+        cwd: &str,
+        model: Option<&str>,
+        mcp_servers: &[Value],
+        actor: &str,
+    ) -> Result<SessionHandle, ControlError>;
+    fn resume(
+        &self,
+        session_id: &str,
+        cwd: Option<&str>,
+        mcp_servers: &[Value],
+        actor: &str,
+    ) -> Result<SessionHandle, ControlError>;
+    fn start_turn(
+        &self,
+        session_id: &str,
+        prompt: &[Value],
+        request_id: &str,
+        on_busy: &str,
+        actor: &str,
+    ) -> Result<String, ControlError>;
+    fn events(&self, run_id: &str, after: i64, limit: usize) -> Result<Value, ControlError>;
+    fn wait(&self, run_id: &str, timeout_secs: Option<f64>) -> Result<RunResult, ControlError>;
+    fn interrupt(&self, run_id: &str, actor: &str) -> Result<(), ControlError>;
+    fn close_session(&self, session_id: &str, actor: &str) -> Result<(), ControlError>;
+    fn list_sessions(&self, cwd: Option<&str>, cursor: Option<&str>)
+        -> Result<Value, ControlError>;
+    fn load_history(&self, session_id: &str) -> Result<Vec<ControlEvent>, ControlError>;
+}
+
+/// Production local controller backed by `SessionRegistry`, `RunStore`,
+/// `TmuxBackend`, and in-process `HistoryObserver` (`sesskit-core`).
+#[derive(Clone)]
+pub struct LocalController {
+    pub root: PathBuf,
+    pub namespace: String,
+    pub marker_namespace: String,
+    pub auto_approve: bool,
+    pub binding: Option<ServerBinding>,
+}
+
+impl LocalController {
+    /// Side-effect-free constructor: performs no I/O, starts no processes,
+    /// and creates no storage.
+    pub fn new(root: Option<PathBuf>, namespace: Option<&str>) -> Self {
+        let ns = namespace.unwrap_or(DEFAULT_NAMESPACE).to_string();
+        let resolved_root = root.unwrap_or_else(|| default_home().join(&ns));
+        Self {
+            root: resolved_root,
+            namespace: ns,
+            marker_namespace: CORR_NS.to_string(),
+            auto_approve: false,
+            binding: None,
+        }
+    }
+
+    pub fn sessions(&self) -> SessionRegistry {
+        SessionRegistry::new(self.root.clone(), &self.namespace)
+    }
+
+    pub fn run_store(&self) -> Result<RunStore, ControlError> {
+        RunStore::new(Some(self.root.clone()), Some(&self.namespace), None)
+    }
+
+    pub fn backend(&self) -> TmuxBackend {
+        TmuxBackend::new(self.root.clone(), &self.namespace, self.binding.clone())
+    }
+
+    pub fn history(&self) -> HistoryObserver {
+        HistoryObserver::new(&self.marker_namespace)
+    }
+
+    fn record_to_result(run_id: &str, record: &Value) -> RunResult {
+        let state = match record.get("execution").and_then(Value::as_str) {
+            Some("completed") => RunState::Completed,
+            Some("failed") => RunState::Failed,
+            Some("interrupted") => RunState::Interrupted,
+            _ => RunState::Unknown,
+        };
+        let final_response = record
+            .get("result")
+            .and_then(|r| r.get("final_response"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let stop_reason = record
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let error = record.get("error").and_then(Value::as_object).cloned();
+        let evidence = record
+            .get("result")
+            .and_then(|r| r.get("outcome_evidence"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        RunResult {
+            run_id: run_id.to_string(),
+            state,
+            final_response,
+            stop_reason,
+            error,
+            evidence,
+        }
+    }
+
+    fn poll_and_settle(&self, run_id: &str) -> Result<Value, ControlError> {
+        let store = self.run_store()?;
+        let record = store.get(run_id, false)?;
+        if is_settled(record.get("execution").and_then(Value::as_str)) {
+            return Ok(record);
+        }
+        if let Some(session_id) = record.get("session_ref").and_then(Value::as_str) {
+            if let Ok(row) = self.sessions().get(session_id) {
+                if let (Some(native_id), Some(hist_path)) =
+                    (row.native_id.as_deref(), row.history_path.as_deref())
+                {
+                    if let Ok(obs) =
+                        self.history()
+                            .read_activity(&row.runtime, native_id, Path::new(hist_path))
+                    {
+                        let baseline = record
+                            .get("baseline_seq")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let correlated =
+                            self.history().correlate_observation(&obs, run_id, baseline);
+                        let changes = observation_changes(&correlated, false);
+                        if !changes.is_empty() {
+                            return store.update(run_id, &changes, None, None, false, None);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(record)
+    }
+}
+
+impl SessionController for LocalController {
+    fn capabilities(&self, runtime: &str) -> Result<Value, ControlError> {
+        let reg = default_registry();
+        let profile = reg.get(runtime)?;
+        serde_json::to_value(describe_runtime(profile))
+            .map_err(|e| ControlError::unavailable(format!("Cannot encode capabilities: {e}")))
+    }
+
+    fn create(
+        &self,
+        runtime: &str,
+        cwd: &str,
+        model: Option<&str>,
+        mcp_servers: &[Value],
+        actor: &str,
+    ) -> Result<SessionHandle, ControlError> {
+        let plan = build_create_plan(
+            runtime,
+            Some(cwd),
+            &CreatePlanOptions {
+                model,
+                auto_approve: self.auto_approve,
+                mcp_servers,
+                ..Default::default()
+            },
+        )?;
+        check_executable(&plan)?;
+        let backend = self.backend();
+        let ident = backend.new_ident();
+        let (pane, instance_id) = backend.host(
+            runtime,
+            &plan.argv,
+            plan.cwd.as_deref(),
+            &plan.env,
+            Some(&ident),
+        )?;
+        let now = now_unix_f64();
+        let session_id = format!("ses_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let row = SessionRow {
+            id: session_id,
+            runtime: runtime.to_string(),
+            cwd: cwd.to_string(),
+            native_id: None,
+            instance_id,
+            pane: Some(pane),
+            title: None,
+            history_path: None,
+            identity_evidence: None,
+            status: "hosted".into(),
+            actor: actor.to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        let saved = self.sessions().put(row, actor, "session.create")?;
+        Ok(saved.to_handle())
+    }
+
+    fn resume(
+        &self,
+        session_id: &str,
+        cwd: Option<&str>,
+        mcp_servers: &[Value],
+        actor: &str,
+    ) -> Result<SessionHandle, ControlError> {
+        let mut row = self.sessions().get(session_id)?;
+        if let Some(requested_cwd) = cwd {
+            if requested_cwd != row.cwd {
+                return Err(ControlError::conflict(format!(
+                    "Requested cwd {requested_cwd:?} does not match stored session cwd {:?}.",
+                    row.cwd
+                )));
+            }
+        }
+        let backend = self.backend();
+        if let Some(ref pane) = row.pane {
+            if backend.live_owned(pane) {
+                return Ok(row.to_handle());
+            }
+        }
+        let plan = build_resume_plan(
+            &row.runtime,
+            &ResumeSessionMapping {
+                id: row.native_id.as_deref(),
+                path: row.history_path.as_deref(),
+                cwd: Some(&row.cwd),
+            },
+            &ResumePlanOptions {
+                auto_approve: self.auto_approve,
+                mcp_servers,
+                ..Default::default()
+            },
+        )?;
+        check_executable(&plan)?;
+        let ident = backend.new_ident();
+        let (pane, instance_id) = backend.host(
+            &row.runtime,
+            &plan.argv,
+            plan.cwd.as_deref(),
+            &plan.env,
+            Some(&ident),
+        )?;
+        row.pane = Some(pane);
+        row.instance_id = instance_id;
+        row.status = "hosted".into();
+        let saved = self.sessions().put(row, actor, "session.resume")?;
+        Ok(saved.to_handle())
+    }
+
+    fn start_turn(
+        &self,
+        session_id: &str,
+        prompt: &[Value],
+        request_id: &str,
+        on_busy: &str,
+        actor: &str,
+    ) -> Result<String, ControlError> {
+        if !matches!(on_busy, "queue" | "steer" | "reject") {
+            return Err(ControlError::usage(format!(
+                "Unknown on_busy mode: {on_busy:?}"
+            )));
+        }
+        let blocks = normalize_prompt(prompt)?;
+        let text = prompt_text(&blocks);
+        let row = self.sessions().get(session_id)?;
+        let store = self.run_store()?;
+
+        let active_for_target: Vec<Value> = store
+            .unsettled()?
+            .into_iter()
+            .filter(|r| r.get("session_ref").and_then(Value::as_str) == Some(session_id))
+            .collect();
+        if on_busy == "reject" && !active_for_target.is_empty() {
+            return Err(ControlError::conflict(format!(
+                "Session {session_id} is busy with an active run (on_busy=reject)."
+            )));
+        }
+        if on_busy == "steer" && !active_for_target.is_empty() {
+            return Err(ControlError::unsupported(
+                "True steering into an active turn is not supported on this backend; refusing to queue silently.",
+            ));
+        }
+
+        let spec = json!({
+            "session_id": session_id,
+            "runtime": row.runtime,
+            "blocks": blocks,
+            "on_busy": on_busy,
+        });
+        let mut initial = Map::new();
+        initial.insert("session_ref".into(), Value::String(session_id.to_string()));
+        initial.insert("runtime".into(), Value::String(row.runtime.clone()));
+        initial.insert("delivery".into(), Value::String("accepted".into()));
+        initial.insert("execution".into(), Value::String("queued".into()));
+        if let Some(ref pane) = row.pane {
+            initial.insert("host".into(), Value::String(pane.clone()));
+        }
+
+        let (record, created) = store.create(actor, request_id, &spec, &initial)?;
+        let run_id = record
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        if created && active_for_target.is_empty() {
+            if let Some(ref pane) = row.pane {
+                let backend = self.backend();
+                if backend.live_owned(pane) {
+                    let wired = wire_prompt(&run_id, "initial", &text, &self.marker_namespace);
+                    if backend.submit_text(pane, &wired, true).is_ok() {
+                        let mut changes = Map::new();
+                        changes.insert("delivery".into(), Value::String("submitted".into()));
+                        changes.insert("execution".into(), Value::String("running".into()));
+                        let _ = store.update(&run_id, &changes, Some(actor), None, false, None);
+                    }
+                }
+            }
+        }
+        Ok(run_id)
+    }
+
+    fn events(&self, run_id: &str, after: i64, limit: usize) -> Result<Value, ControlError> {
+        self.run_store()?.events(run_id, after, limit)
+    }
+
+    fn wait(&self, run_id: &str, timeout_secs: Option<f64>) -> Result<RunResult, ControlError> {
+        let timeout = timeout_secs.unwrap_or(300.0).max(0.0);
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+        loop {
+            let record = self.poll_and_settle(run_id)?;
+            if is_settled(record.get("execution").and_then(Value::as_str)) {
+                return Ok(Self::record_to_result(run_id, &record));
+            }
+            if Instant::now() >= deadline {
+                return Err(ControlError::wait_timeout(format!(
+                    "Run {run_id} did not settle within {timeout}s; the work was not cancelled."
+                )));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn interrupt(&self, run_id: &str, actor: &str) -> Result<(), ControlError> {
+        let store = self.run_store()?;
+        let record = store.get(run_id, false)?;
+        let expected = record
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let key = format!("interrupt-{}", Uuid::new_v4().simple());
+        let (_msg, updated, _is_new) = store.cancel_queued(run_id, actor, &key, &expected)?;
+        if is_settled(updated.get("execution").and_then(Value::as_str)) {
+            return Ok(());
+        }
+        if let Some(session_id) = record.get("session_ref").and_then(Value::as_str) {
+            if let Ok(row) = self.sessions().get(session_id) {
+                if let Some(ref pane) = row.pane {
+                    let backend = self.backend();
+                    if backend.live_owned(pane) {
+                        let keys = default_registry()
+                            .get(&row.runtime)
+                            .map(|p| p.interrupt_keys.clone())
+                            .unwrap_or_else(|_| vec!["Escape".into()]);
+                        let _ = backend.interrupt(pane, &keys);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn close_session(&self, session_id: &str, actor: &str) -> Result<(), ControlError> {
+        let mut row = self.sessions().get(session_id)?;
+        if let Ok(store) = self.run_store() {
+            if let Ok(unsettled) = store.unsettled() {
+                for run in unsettled {
+                    if run.get("session_ref").and_then(Value::as_str) == Some(session_id) {
+                        if let Some(rid) = run.get("run_id").and_then(Value::as_str) {
+                            let _ = self.interrupt(rid, actor);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref pane) = row.pane {
+            let backend = self.backend();
+            if backend.live_owned(pane) {
+                let _ = backend.close(pane);
+            }
+        }
+        row.status = "closed".into();
+        let _ = self.sessions().put(row, actor, "session.close")?;
+        Ok(())
+    }
+
+    fn list_sessions(
+        &self,
+        cwd: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        let rows = self.sessions().list(cwd)?;
+        let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
+        let slice = if offset < rows.len() {
+            &rows[offset..(offset + LIST_PAGE_SIZE).min(rows.len())]
+        } else {
+            &[]
+        };
+        let next_cursor = if offset + slice.len() < rows.len() {
+            Some((offset + slice.len()).to_string())
+        } else {
+            None
+        };
+        let sessions: Vec<Value> = slice
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "runtime": r.runtime,
+                    "cwd": r.cwd,
+                    "native_id": r.native_id,
+                    "instance_id": r.instance_id,
+                    "status": r.status,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "sessions": sessions,
+            "next_cursor": next_cursor,
+        }))
+    }
+
+    fn load_history(&self, session_id: &str) -> Result<Vec<ControlEvent>, ControlError> {
+        let row = self.sessions().get(session_id)?;
+        let (Some(native_id), Some(hist_path)) =
+            (row.native_id.as_deref(), row.history_path.as_deref())
+        else {
+            return Ok(Vec::new());
+        };
+        let obs = self
+            .history()
+            .read_activity(&row.runtime, native_id, Path::new(hist_path))?;
+        let mut out = Vec::with_capacity(obs.events.len());
+        for (idx, ev) in obs.events.iter().enumerate() {
+            let projected = project_event(ev, None);
+            let data = projected.as_object().cloned().unwrap_or_default();
+            let seq = ev
+                .get("seq")
+                .and_then(Value::as_i64)
+                .unwrap_or((idx + 1) as i64);
+            let kind = ev
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("native_event")
+                .to_string();
+            let evidence = ev
+                .get("evidence")
+                .and_then(|e| e.get("origin"))
+                .and_then(Value::as_str)
+                .unwrap_or("native")
+                .to_string();
+            out.push(ControlEvent {
+                seq,
+                kind,
+                session_id: session_id.to_string(),
+                run_id: None,
+                data,
+                evidence,
+                generation: obs.revision.clone(),
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_registry_read_only_never_creates_db() {
+        let root = std::env::temp_dir().join(format!("asc_ctrl_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let ctrl = LocalController::new(Some(root.clone()), Some("default"));
+        let page = ctrl.list_sessions(None, None).expect("empty list");
+        assert_eq!(page["sessions"], json!([]));
+        assert!(!ctrl.sessions().exists());
+        let err = ctrl.sessions().get("ses_missing").expect_err("not found");
+        assert_eq!(err.code, "not_found");
+        assert!(!ctrl.sessions().exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

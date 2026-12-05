@@ -181,3 +181,130 @@ def test_acp_usage_error_keeps_stdout_clean() -> None:
     assert rs.returncode == 2
     assert py.stdout == ""
     assert rs.stdout == ""
+
+
+def test_session_create_dry_run_explicit_and_besteffort_parity(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+
+    # Explicit runtime dry-run
+    args = ("session", "create", "--runtime", "codex", "--cwd", str(proj), "--prompt", "hello", "--dry-run", "--json")
+    py = _run_py(*args)
+    rs = _run_rs(*args)
+    assert py.returncode == 0 and rs.returncode == 0
+    py_env = json.loads(py.stdout)
+    rs_env = json.loads(rs.stdout)
+    assert py_env["data"]["dry_run"] is True and rs_env["data"]["dry_run"] is True
+    assert py_env["data"]["status"] == rs_env["data"]["status"] == "planned"
+    assert py_env["data"]["launch"] == rs_env["data"]["launch"]
+    assert py_env["data"]["prompt_chars"] == rs_env["data"]["prompt_chars"] == 5
+
+    # Omitted runtime -> best-effort dry-run
+    be_args = ("session", "create", "--cwd", str(proj), "--prompt", "fix bug", "--dry-run", "--json")
+    py_be = _run_py(*be_args)
+    rs_be = _run_rs(*be_args)
+    assert py_be.returncode == 0 and rs_be.returncode == 0
+    py_be_env = json.loads(py_be.stdout)
+    rs_be_env = json.loads(rs_be.stdout)
+    assert py_be_env["data"]["candidates"] == rs_be_env["data"]["candidates"]
+    assert py_be_env["data"]["policy"] == rs_be_env["data"]["policy"]
+    assert py_be_env["data"]["prompt_chars"] == rs_be_env["data"]["prompt_chars"] == 7
+
+
+def test_session_create_protected_dir_guard_parity() -> None:
+    args = ("session", "create", "--runtime", "codex", "--cwd", "/", "--dry-run", "--json")
+    py = _run_py(*args)
+    rs = _run_rs(*args)
+    assert py.returncode == 2 and rs.returncode == 2
+    assert json.loads(py.stdout)["error"]["code"] == json.loads(rs.stdout)["error"]["code"] == "usage_error"
+
+
+def test_session_list_empty_readonly_parity(tmp_path: Path) -> None:
+    root = tmp_path / "empty-root"
+    args = ("session", "list", "--root", str(root), "--json")
+    py = _run_py(*args)
+    rs = _run_rs(*args)
+    assert py.returncode == 0 and rs.returncode == 0
+    assert json.loads(py.stdout) == json.loads(rs.stdout)
+    assert not root.exists(), "session list must never create storage"
+
+
+def test_session_resume_and_run_submit_dry_run_parity(tmp_path: Path) -> None:
+    resume_args = ("session", "resume", "--session-id", "ses_abc123", "--dry-run", "--json")
+    py_r = _run_py(*resume_args)
+    rs_r = _run_rs(*resume_args)
+    assert py_r.returncode == 0 and rs_r.returncode == 0
+    assert json.loads(py_r.stdout)["data"]["session"] == json.loads(rs_r.stdout)["data"]["session"]
+
+    submit_args = (
+        "run",
+        "submit",
+        "--session-id",
+        "ses_abc123",
+        "--prompt",
+        "check tests",
+        "--request-id",
+        "req-fixed-1",
+        "--dry-run",
+        "--json",
+    )
+    py_s = _run_py(*submit_args)
+    rs_s = _run_rs(*submit_args)
+    assert py_s.returncode == 0 and rs_s.returncode == 0
+    assert json.loads(py_s.stdout)["data"]["run"] == json.loads(rs_s.stdout)["data"]["run"]
+
+
+def test_run_and_session_not_found_parity(tmp_path: Path) -> None:
+    root = tmp_path / "nf-root"
+    for args in [
+        ("session", "close", "--root", str(root), "--session-id", "ses_missing", "--json"),
+        ("run", "wait", "--root", str(root), "--run-id", "run_missing", "--timeout", "1", "--json"),
+        ("run", "events", "--root", str(root), "--run-id", "run_missing", "--json"),
+        ("run", "interrupt", "--root", str(root), "--run-id", "run_missing", "--json"),
+    ]:
+        py = _run_py(*args)
+        rs = _run_rs(*args)
+        assert py.returncode == 3 and rs.returncode == 3
+        assert json.loads(py.stdout)["error"]["code"] == json.loads(rs.stdout)["error"]["code"] == "not_found"
+        assert not root.exists()
+
+
+def test_cross_language_sqlite_store_interoperability(tmp_path: Path) -> None:
+    """A RunStore created by Python is read identically by the Rust CLI (events/wait/interrupt)."""
+    from agent_session_control.store import RunStore
+
+    root = tmp_path / "interop"
+    store = RunStore(root=root, namespace="default")
+    rec, created = store.create(
+        "alice",
+        "req-interop-1",
+        {"prompt": "hi", "session_id": "ses_1"},
+        {"delivery": "accepted", "execution": "queued", "session_ref": "ses_1"},
+    )
+    assert created is True
+    run_id = rec["run_id"]
+
+    # Rust CLI reads events written by Python RunStore
+    rs_ev = _run_rs("run", "events", "--root", str(root), "--run-id", run_id, "--json")
+    assert rs_ev.returncode == 0, rs_ev.stdout + rs_ev.stderr
+    ev_env = json.loads(rs_ev.stdout)
+    assert ev_env["ok"] is True
+    assert ev_env["data"]["run_id"] == run_id
+    assert len(ev_env["data"]["events"]) == 1
+
+    # Rust CLI atomically cancels the Python-created queued run via cancel_queued
+    rs_int = _run_rs("run", "interrupt", "--root", str(root), "--run-id", run_id, "--json")
+    assert rs_int.returncode == 0, rs_int.stdout + rs_int.stderr
+
+    # Python RunStore observes the exact Rust-settled state and audit trail
+    updated = store.get(run_id)
+    assert updated["delivery"] == "rejected"
+    assert updated["execution"] == "interrupted"
+    assert updated["error"]["code"] == "cancelled"
+    assert any(a["action"] == "run.cancel" for a in store.audit_trail(target=run_id))
+
+    # Rust CLI wait immediately returns the settled RunResult
+    rs_wait = _run_rs("run", "wait", "--root", str(root), "--run-id", run_id, "--timeout", "1", "--json")
+    assert rs_wait.returncode == 0
+    wait_env = json.loads(rs_wait.stdout)
+    assert wait_env["data"]["run"]["state"] == "interrupted"

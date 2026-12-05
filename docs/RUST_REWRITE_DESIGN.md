@@ -207,7 +207,11 @@ with `pyproject.toml` during M1–M4:
   and installed the `--release` native binary to `~/.local/bin/agent-session-control`.
   Verified 31 Rust tests + 35/35 black-box parity tests, `cargo fmt` & strict
   `clippy --locked` clean.
-- [ ] **M5-b (Python retirement)**: Gated on downstream consumer cutover
-  (`Corral/cli/src/corral/{control,control_worker,embed,terminal_navigation_state}.py`
-  still imports `agent_session_control` in Python). Retain `src/agent_session_control/`
-  and `pyproject.toml` until `Corral` migrates to the native Rust binary/crates.
+- [ ] **M5-b (Python retirement — Path B adopted 2026-12-05)**: No PyO3 bridge
+  will be added between Python `Corral` and `asc-core` (keeps modules decoupled
+  and avoids transitional glue). Legacy Python `Corral` remains pinned to the
+  frozen `v0.1.5` Python archive wheel while Rust `Corral` (`corral-tui-rs`)
+  consumes `asc-core` / `asc-acp` (and `sesskit-core`) directly as pure-Rust
+  crates or over the standalone CLI/ACP boundary. Once Rust `Corral` replaces
+  the Python host, remove `src/agent_session_control/`, `pyproject.toml`, and
+  `uv.lock`.
